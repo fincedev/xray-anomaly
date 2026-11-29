@@ -101,6 +101,34 @@ pub struct DdsImage<'a> {
     pub mips: Vec<DdsMipLevel<'a>>,
 }
 
+impl DdsImage<'_> {
+    /// Select the cooked first mip of a 2D texture, like D3DX11_IMAGE_LOAD_INFO.
+    /// D3D12 requires a block-compressed texture's base dimensions to be block aligned.
+    pub fn skip_finest_2d_mips(&mut self, requested: u32) {
+        if self.is_cubemap || self.depth != 1 || self.mips.len() < 2 || requested == 0 {
+            return;
+        }
+
+        let mut first = (requested as usize).min(self.mips.len() - 1);
+        if self.is_block_compressed {
+            while first > 0 {
+                let mip = &self.mips[first];
+                if mip.width.is_multiple_of(4) && mip.height.is_multiple_of(4) {
+                    break;
+                }
+                first -= 1;
+            }
+        }
+        self.width = self.mips[first].width;
+        self.height = self.mips[first].height;
+        self.mips.drain(..first);
+        self.mip_count = self.mips.len() as u32;
+        for (level, mip) in self.mips.iter_mut().enumerate() {
+            mip.level = level as u32;
+        }
+    }
+}
+
 /// Parse a raw in-memory DDS byte stream into structured image metadata and subresource slices
 pub fn parse_dds(bytes: &[u8]) -> Result<DdsImage<'_>, TextureError> {
     if bytes.len() < 128 {
@@ -628,6 +656,26 @@ mod tests {
         assert_eq!(img.height, 8);
         assert_eq!(img.format, DXGI_FORMAT_BC3_UNORM);
         assert_eq!(img.mips[0].slice_pitch, 64);
+    }
+
+    #[test]
+    fn selects_cooked_mips_without_creating_an_unaligned_bc_texture() {
+        let mut buf = create_test_dds(8, 8, FOURCC_DXT1, 56);
+        let flags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_MIPMAPCOUNT;
+        buf[8..12].copy_from_slice(&flags.to_le_bytes());
+        buf[28..32].copy_from_slice(&4u32.to_le_bytes());
+        buf[160..168].fill(1);
+        buf[168..176].fill(2);
+        buf[176..184].fill(3);
+
+        let mut image = parse_dds(&buf).unwrap();
+        image.skip_finest_2d_mips(2);
+
+        assert_eq!((image.width, image.height, image.mip_count), (4, 4, 3));
+        for (level, mip) in image.mips.iter().enumerate() {
+            assert_eq!(mip.level, level as u32);
+            assert_eq!(mip.data[0], level as u8 + 1);
+        }
     }
 
     #[test]

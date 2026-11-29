@@ -841,6 +841,12 @@ impl HudWeaponController {
         }
     }
 
+    pub(crate) fn is_lod_reduced_texture(&self, vpath: &str) -> bool {
+        self.sound_config.as_ref()
+            .and_then(|config| config.sections.get("reduce_lod_texture_list"))
+            .is_some_and(|section| section.entries.keys().any(|pattern| vpath.contains(pattern)))
+    }
+
     /// Compute world-space HUD root matrix anchored to `camera` with ADS blend, holster dip,
     /// reload tilt, and recoil kickback.
     pub fn compute_hud_root_transform(&self, camera: &FirstPersonCamera) -> XRayMatrix {

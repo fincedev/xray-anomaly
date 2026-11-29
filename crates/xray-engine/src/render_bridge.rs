@@ -329,7 +329,8 @@ pub struct RenderBridge {
     dynamic_ogf_cache: BTreeMap<String, Arc<[GpuOgfSubMesh]>>,
     retired_world_meshes: Vec<MeshHandle>,
     hud_mesh_cache: BTreeMap<String, MeshHandle>,
-    hud_textures: BTreeMap<String, HudTextures>,
+    hud_textures: BTreeMap<(String, bool), HudTextures>,
+    hud_texture_lod: u32,
     hud_light_tracker: ObjectLightTracker,
     hud_light_config: LightTrackConfig,
     ambient_scale: f32,
@@ -389,6 +390,7 @@ impl RenderBridge {
             retired_world_meshes: Vec::new(),
             hud_mesh_cache: BTreeMap::new(),
             hud_textures: BTreeMap::new(),
+            hud_texture_lod: 0,
             hud_light_tracker: ObjectLightTracker::default(),
             hud_light_config: LightTrackConfig::default(),
             ambient_scale: 1.0,
@@ -926,6 +928,8 @@ impl RenderBridge {
     }
 
     pub(crate) fn load_render_profile(&mut self, profile: &str) {
+        self.hud_texture_lod = 0;
+        self.hud_textures.clear();
         self.geometry_lod = 0.75;
         self.ambient_scale = 1.0;
         self.hemisphere_scale = 1.0;
@@ -943,6 +947,12 @@ impl RenderBridge {
                     _ => {}
                 }
                 has_native_settings = true;
+                continue;
+            }
+            if cvar == "texture_lod" {
+                if let Ok(lod @ 0..=4) = value.parse() {
+                    self.hud_texture_lod = lod;
+                }
                 continue;
             }
             let Ok(value) = value.parse::<f32>() else { continue };
@@ -1032,8 +1042,10 @@ impl RenderBridge {
                 .unwrap_or_default();
             let center = matrix_transform_point(&part.world_transform, part.visual_center);
             let order = material.sort_order(distance_sq(camera.position, center));
+            let lod = self.hud_texture_lod;
             let textures = self.resolve_hud_textures(
                 renderer, vfs, part.texture_vpath.as_deref(), material.blend,
+                |path| hud_first_mip(lod, weapon.is_lod_reduced_texture(path)),
             );
             batch.draws.push(HudDrawItem { part, textures, material, transform_index, order });
         }
@@ -1047,6 +1059,7 @@ impl RenderBridge {
         vfs: Option<&VirtualFileSystem>,
         texture: Option<&str>,
         blend: HudBlend,
+        first_mip: impl Fn(&str) -> u32,
     ) -> HudTextures {
         let mut textures = HudTextures {
             albedo: self.fallback_albedo,
@@ -1056,29 +1069,33 @@ impl RenderBridge {
             material_id: 1.0,
         };
         let (Some(texture), Some(vfs)) = (texture, vfs) else { return textures };
-        let key = texture_stem_to_dds_vpath(texture);
-        if blend == HudBlend::Opaque && let Some(cached) = self.hud_textures.get(&key) {
+        let opaque = blend == HudBlend::Opaque;
+        let key = (texture_stem_to_dds_vpath(texture), opaque);
+        if let Some(cached) = self.hud_textures.get(&key) {
             return *cached;
         }
-        textures.albedo = try_load_vfs_texture(renderer, Some(vfs), &key)
-            .unwrap_or(self.fallback_albedo);
-        if blend == HudBlend::Opaque {
+        let load = |renderer: &mut Dx12Renderer, path: &str| {
+            let path = path.to_ascii_lowercase().replace('/', "\\");
+            try_load_vfs_texture_mips(renderer, Some(vfs), &path, first_mip(&path))
+        };
+        textures.albedo = load(renderer, &key.0).unwrap_or(self.fallback_albedo);
+        if opaque {
             if let Ok(Some(params)) = load_thm_from_vfs(vfs, texture) {
                 let links = params.resolve_texture_links(texture);
                 textures.material_id = links.material_id;
                 if let Some(bump) = links.bump {
-                    textures.normal = try_load_vfs_texture(renderer, Some(vfs), &bump.bump_dds);
+                    textures.normal = load(renderer, &bump.bump_dds);
                     if textures.normal.is_some() {
                         textures.packed_bump = true;
-                        textures.normal_error = try_load_vfs_texture(renderer, Some(vfs), &bump.bump_hash_dds);
+                        textures.normal_error = load(renderer, &bump.bump_hash_dds);
                     }
                 }
                 if textures.normal.is_none() && let Some(path) = links.ext_normal_map_dds {
-                    textures.normal = try_load_vfs_texture(renderer, Some(vfs), &path);
+                    textures.normal = load(renderer, &path);
                 }
             }
-            self.hud_textures.insert(key, textures);
         }
+        self.hud_textures.insert(key, textures);
         textures
     }
 
@@ -1890,7 +1907,26 @@ fn try_load_vfs_texture(
     vfs: Option<&VirtualFileSystem>,
     vpath: &str,
 ) -> Option<DescriptorIndex> {
-    match load_vfs_texture(renderer, vfs, vpath) {
+    try_load_vfs_texture_mips(renderer, vfs, vpath, 0)
+}
+
+fn hud_first_mip(texture_lod: u32, reduce: bool) -> u32 {
+    // Monolith get_texture_load_lod uses the lower thresholds for names in
+    // [reduce_lod_texture_list]. This runtime runs in a 64-bit address space.
+    if reduce {
+        u32::from(texture_lod >= 1) + u32::from(texture_lod >= 3)
+    } else {
+        u32::from(texture_lod >= 2) + u32::from(texture_lod >= 4)
+    }
+}
+
+fn try_load_vfs_texture_mips(
+    renderer: &mut Dx12Renderer,
+    vfs: Option<&VirtualFileSystem>,
+    vpath: &str,
+    first_mip: u32,
+) -> Option<DescriptorIndex> {
+    match load_vfs_texture_mips(renderer, vfs, vpath, first_mip) {
         Ok(index) => Some(index),
         Err(error) => {
             // Bound diagnostics and report each failed path once, rather than every frame.
@@ -1913,6 +1949,15 @@ pub fn load_vfs_texture(
     vfs: Option<&VirtualFileSystem>,
     vpath: &str,
 ) -> Result<DescriptorIndex, String> {
+    load_vfs_texture_mips(renderer, vfs, vpath, 0)
+}
+
+fn load_vfs_texture_mips(
+    renderer: &mut Dx12Renderer,
+    vfs: Option<&VirtualFileSystem>,
+    vpath: &str,
+    first_mip: u32,
+) -> Result<DescriptorIndex, String> {
     let normalized = xray_vfs::normalize_virtual_path(vpath)
         .map_err(|e| format!("path normalization: {e:?}"))?;
     // Level-local lightmaps/terrain paths must retain their levels/ prefix.
@@ -1921,15 +1966,21 @@ pub fn load_vfs_texture(
     } else {
         texture_stem_to_dds_vpath(&normalized)
     };
-    if let Some(existing) = renderer.get_texture(&key) {
+    let gpu_key = if first_mip == 0 {
+        std::borrow::Cow::Borrowed(key.as_str())
+    } else {
+        std::borrow::Cow::Owned(format!("{key}#first_mip_{first_mip}"))
+    };
+    if let Some(existing) = renderer.get_texture(&gpu_key) {
         return Ok(existing.descriptor_index);
     }
     let vfs = vfs.ok_or_else(|| "VFS not attached".to_owned())?;
     let source = vfs.resolve(&key).map_err(|e| format!("VFS lookup {key}: {e:?}"))?;
     let bytes = vfs.read_bytes(&key).map_err(|e| format!("VFS read {source:?}: {e:?}"))?;
-    let dds = xray_render_dx12::texture::parse_dds(&bytes)
+    let mut dds = xray_render_dx12::texture::parse_dds(&bytes)
         .map_err(|e| format!("DDS decode {key} from {source:?}: {e:?}"))?;
-    renderer.load_parsed_dds_texture(&key, &dds)
+    dds.skip_finest_2d_mips(first_mip);
+    renderer.load_parsed_dds_texture(&gpu_key, &dds)
         .map_err(|e| format!("GPU upload {key} from {source:?}: {e:?}"))
 }
 

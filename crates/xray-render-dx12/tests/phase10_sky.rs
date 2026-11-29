@@ -425,6 +425,7 @@ fn test_skybox_occlusion_by_foreground_geometry() {
     let farther = vertices.map(|mut v| { v.position[2] = 0.75; v });
     let front_quad = renderer.create_mesh(&closer, &indices).unwrap();
     let rear_quad = renderer.create_mesh(&farther, &indices).unwrap();
+    let backface = renderer.create_mesh(&closer, &[0, 2, 1, 0, 3, 2]).unwrap();
     let lens = renderer.load_texture_from_dds("lens", &create_solid_color_rgba8_dds(4, 4, 0, 0, 255, 128)).unwrap();
     let dot = renderer.load_texture_from_dds("dot", &create_solid_color_rgba8_dds(4, 4, 255, 0, 0, 64)).unwrap();
 
@@ -449,6 +450,9 @@ fn test_skybox_occlusion_by_foreground_geometry() {
     renderer.draw_hud_mesh_with_material(front_quad, Some(dot), u32::MAX, 0, HudBlend::Opaque, Some(128)).unwrap();
     renderer.draw_hud_mesh_with_material(front_quad, Some(lens), u32::MAX, 0, HudBlend::Alpha, Some(0)).unwrap();
     renderer.draw_hud_mesh_with_material(rear_quad, Some(dot), u32::MAX, 0, HudBlend::Additive, Some(0)).unwrap();
+    // A back-facing layer must not add a second copy of the lens or reticle.
+    renderer.draw_hud_mesh_with_material(backface, Some(lens), u32::MAX, 0, HudBlend::Alpha, Some(0)).unwrap();
+    renderer.draw_hud_mesh_with_material(backface, Some(dot), u32::MAX, 0, HudBlend::Additive, Some(0)).unwrap();
 
     let cmd = renderer.current_cmd_list.as_ref().unwrap();
     let backbuffer = renderer.swapchain.as_ref().unwrap().current_backbuffer_resource();

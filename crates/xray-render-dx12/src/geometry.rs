@@ -371,6 +371,9 @@ impl GeometryPipeline {
         };
 
         let pso = unsafe { device.CreateGraphicsPipelineState(&desc) };
+        // Monolith's model_def_lq and Lua reticle passes use the default CCW
+        // cull state. Keep the opaque legacy pipeline's existing raster state.
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
         desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
         let blend = &mut desc.BlendState.RenderTarget[0];
         blend.BlendEnable = true.into();
