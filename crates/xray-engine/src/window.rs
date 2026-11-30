@@ -77,6 +77,7 @@ struct WindowInternalState {
     events: Mutex<Vec<WindowEvent>>,
     is_closed: AtomicBool,
     menu_cursor: AtomicBool,
+    native_menu_cursor: AtomicBool,
 }
 
 pub struct EngineWindow {
@@ -142,6 +143,7 @@ impl EngineWindow {
             events: Mutex::new(Vec::with_capacity(32)),
             is_closed: AtomicBool::new(false),
             menu_cursor: AtomicBool::new(false),
+            native_menu_cursor: AtomicBool::new(false),
         });
 
         let hwnd = unsafe {
@@ -210,6 +212,10 @@ impl EngineWindow {
         unsafe { GetForegroundWindow() == self.hwnd }
     }
 
+    pub(crate) fn is_borderless(&self) -> bool {
+        self.windowed.is_some()
+    }
+
     /// Toggle borderless fullscreen on this window's current monitor.
     pub(crate) fn toggle_fullscreen(&mut self) -> windows::core::Result<()> {
         let hwnd = self.hwnd;
@@ -253,8 +259,9 @@ impl EngineWindow {
         }
     }
 
-    pub(crate) fn set_menu_cursor(&self, visible: bool) {
+    pub(crate) fn set_menu_cursor(&self, visible: bool, native: bool) {
         self.state.menu_cursor.store(visible, Ordering::Relaxed);
+        self.state.native_menu_cursor.store(native, Ordering::Relaxed);
     }
 
     /// Pump Windows event queue and dispatch to `EngineInput`
@@ -341,6 +348,10 @@ unsafe extern "system" fn wnd_proc(
             WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT
                 && state.menu_cursor.load(Ordering::Relaxed) =>
             {
+                if state.native_menu_cursor.load(Ordering::Relaxed) {
+                    unsafe { SetCursor(None); }
+                    return LRESULT(1);
+                }
                 if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_ARROW) } {
                     unsafe { SetCursor(Some(cursor)); }
                     return LRESULT(1);

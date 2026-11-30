@@ -901,6 +901,7 @@ impl RenderBridge {
         menu: &crate::ui_pause::PauseMenu,
         vfs: Option<&VirtualFileSystem>,
         single_player: bool,
+        cursor: (f32, f32),
     ) -> WinResult<()> {
         let (width, height) = (renderer.stats().width, renderer.stats().height);
         if self.pause_font_height != height {
@@ -919,12 +920,16 @@ impl RenderBridge {
         let fallback = self.ui_font.as_ref().or_else(|| self.pause_fonts.values().find_map(Option::as_ref));
         let fonts = sections.map(|section| self.pause_fonts.get(section).and_then(Option::as_ref).or(fallback));
         renderer.clear_backbuffer([0.025, 0.032, 0.033, 1.0]);
-        menu.render(renderer, fonts, [width, height], single_player);
+        if self.inventory_atlas.is_none() && let Some(vfs) = vfs {
+            self.inventory_atlas = Some(load_ui_texture_atlases_from_vfs(vfs).unwrap_or_default());
+        }
+        menu.render(renderer, fonts, [width, height], single_player, vfs, self.inventory_atlas.as_ref(), cursor);
         renderer.ui_flush(width, height)
     }
 
     pub(crate) fn reset_pause_fonts(&mut self) {
         self.pause_fonts.clear();
+        self.inventory_atlas = None;
     }
 
     pub(crate) fn load_render_profile(&mut self, profile: &str) {

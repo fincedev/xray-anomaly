@@ -349,7 +349,13 @@ pub fn upload_dds_texture(
     cmd: &ID3D12GraphicsCommandList,
     dds: &DdsImage,
 ) -> WinResult<(ID3D12Resource, ID3D12Resource)> {
-    let (alloc_w, alloc_h, alloc_mips) = if dds.is_block_compressed && (dds.width < 4 || dds.height < 4) {
+    let (alloc_w, alloc_h, alloc_mips) = if dds.is_block_compressed && dds.mip_count == 1
+        && !dds.is_cubemap && dds.depth == 1
+    {
+        // Anomaly UI DDS files can have partial edge blocks. The source already
+        // includes these blocks, even though DX12 requires aligned dimensions.
+        (u64::from(dds.width).next_multiple_of(4), dds.height.next_multiple_of(4), 1)
+    } else if dds.is_block_compressed && (dds.width < 4 || dds.height < 4) {
         (dds.width.max(4) as u64, dds.height.max(4), 1)
     } else {
         (dds.width as u64, dds.height, dds.mip_count as usize)
@@ -656,6 +662,17 @@ mod tests {
         assert_eq!(img.height, 8);
         assert_eq!(img.format, DXGI_FORMAT_BC3_UNORM);
         assert_eq!(img.mips[0].slice_pitch, 64);
+    }
+
+    #[test]
+    fn uploads_partial_bc3_blocks_and_keeps_logical_dimensions() {
+        let Ok(mut renderer) = crate::Dx12Renderer::new(1) else { return };
+        let buf = create_test_dds(5, 7, FOURCC_DXT5, 64);
+        let index = renderer.load_texture_from_dds("partial-block-ui", &buf).unwrap();
+        let texture = renderer.get_texture_by_index(index).unwrap();
+        assert_eq!((texture.width, texture.height), (5, 7));
+        let footprint = unsafe { texture.resource.GetDesc() };
+        assert_eq!((footprint.Width, footprint.Height), (8, 8));
     }
 
     #[test]

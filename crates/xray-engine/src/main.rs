@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use xray_engine::{
-    AlifeManager, EngineConfig, EngineRuntime, LevelLoadConfig, NetworkSession, WindowConfig,
+    EngineConfig, EngineRuntime, NetworkSession, WindowConfig,
 };
 use xray_net::{ClientSession, HostSession};
 use xray_vfs::VirtualFileSystem;
@@ -384,38 +384,10 @@ fn run_engine(args: LaunchArgs) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    let saved_alife = save_vpath.as_deref().map(|path| {
-        let mut alife = AlifeManager::load_from_vfs(&vfs, path)?;
-        alife.restore_game_graph(&vfs);
-        Ok::<_, xray_formats::vfs_bridge::AssetLoadError>(alife)
-    }).transpose()?;
-    let level_to_load = if let Some(level_arg) = &args.level {
-        Some(resolve_level_dir(level_arg))
-    } else if let Some(alife) = &saved_alife {
-        let level = if alife.level_name.is_empty() {
-            alife.graph_and_quests.graph_mappings.iter()
-                .find(|mapping| !mapping.level_name.is_empty())
-                .map_or("l01_escape", |mapping| mapping.level_name.as_str())
-        } else {
-            &alife.level_name
-        };
-        let resolved = resolve_level_dir(level);
-        eprintln!("[engine] Auto-resolved level from savegame: {}", resolved);
-        Some(resolved)
-    } else {
-        None
-    };
-
-    if let Some(level_dir) = level_to_load {
-        let level_cfg = LevelLoadConfig {
-            level_dir,
-            ..Default::default()
-        };
-        eprintln!("[engine] Loading level from VFS: {}", level_cfg.level_dir);
-        runtime.load_world_with_alife(
-            &vfs, &level_cfg, save_vpath.as_deref(), saved_alife.unwrap_or_default(),
-        )?;
-        eprintln!("[engine] Level loaded and synced to GPU successfully");
+    if args.level.is_some() || save_vpath.is_some() {
+        runtime.start_game_from_vfs(&vfs, args.level.as_deref().map(resolve_level_dir), save_vpath.as_deref())?;
+    } else if !args.headless && runtime.network.is_none() {
+        runtime.show_main_menu();
     }
 
     if let Some(max_frames) = args.max_frames {

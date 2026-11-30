@@ -1,7 +1,9 @@
 use crate::ui_inventory::UiFontResource;
 use xray_formats::fonts::FontAlignment;
 use xray_formats::vfs_bridge::{load_ui_xml_for_viewport_from_vfs, load_xml_from_vfs};
-use xray_formats::xml_ui::{LocalizationTable, UiViewport, XmlDocument, XmlNode};
+use xray_formats::xml_ui::{
+    LocalizationTable, UiTextureAtlasMap, UiViewport, XmlDocument, XmlNode,
+};
 use xray_render_dx12::Dx12Renderer;
 use xray_vfs::VirtualFileSystem;
 
@@ -10,25 +12,39 @@ pub(super) type Rect = [f32; 4];
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MainAction {
     Resume,
+    New,
+    Load,
+    LastSave,
     Options,
+    Title,
     Quit,
+    Unavailable,
 }
 
 impl MainAction {
     pub fn from_xml(node: &XmlNode) -> Option<Self> {
         match node.attr("name")? {
             "btn_ret" => Some(Self::Resume),
+            "btn_newgame" => Some(Self::New),
+            "btn_load" => Some(Self::Load),
+            "btn_lastsave" => Some(Self::LastSave),
             "btn_options" => Some(Self::Options),
+            "btn_quit_to_mm" => Some(Self::Title),
             "btn_quit" => Some(Self::Quit),
-            _ => None,
+            _ => Some(Self::Unavailable),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Resume => "Return to game",
-            Self::Options => "Options",
+            Self::New => "New game",
+            Self::Load => "Load game",
+            Self::LastSave => "Last save",
+            Self::Options => "Settings",
+            Self::Title => "Quit game",
             Self::Quit => "Exit to Windows",
+            Self::Unavailable => "",
         }
     }
 }
@@ -43,32 +59,39 @@ pub(super) struct MainLayout {
     slider_track_height: f32,
     pub font_section: &'static str,
     pub text_color: [f32; 4],
+    pub background: Vec<TextureWidget>,
+    pub selector_art: Option<TextureWidget>,
+    pub selector_child_y: f32,
+    pub version: Rect,
+    pub disclaimer: Option<Rect>,
 }
 
 impl MainLayout {
     pub fn read(
         xml: &XmlDocument,
         table: Option<&LocalizationTable>,
-        single_player: bool,
+        menu_path: &str,
     ) -> Option<Self> {
         let widget = xml.navigate("shniaga_wnd", 0)?;
         let region = widget.navigate("buttons_region", 0)?;
         let button_height = xml.navigate("button", 0)?.attr_f32("h", 0.0);
-        let path = if single_player {
-            "menu_main_single"
-        } else {
-            "menu_main_mm"
-        };
-        let list = xml.navigate(path, 0)?;
+        let list = xml
+            .navigate(menu_path, 0)
+            .or_else(|| xml.navigate("menu_main", 0))?;
         let mut buttons = Vec::new();
         for node in list.children_named("btn") {
-            if let Some(action) = MainAction::from_xml(node)
-                && !buttons.iter().any(|(id, _)| *id == action)
-            {
-                buttons.push((
-                    action,
-                    localized(table, node.attr("caption"), action.label()),
-                ));
+            if let Some(action) = MainAction::from_xml(node) {
+                let fallback = match node.attr("name") {
+                    Some("btn_save") => "Save game",
+                    Some("btn_mcm") => "Mod Configuration Menu",
+                    Some("btn_originals") => "Original Games",
+                    Some("btn_multiplayer") => "Connect to Session",
+                    _ => action.label(),
+                };
+                let label = localized(table, node.attr("caption"), fallback);
+                if !label.is_empty() {
+                    buttons.push((action, label));
+                }
             }
         }
         let interval = region.attr_f32("vert_interval", 0.0);
@@ -83,7 +106,7 @@ impl MainLayout {
             region.attr_f32("width", 0.0) - left - right,
             button_height,
         ];
-        if buttons.len() != 3 || !valid_rect(first) || !(interval.is_finite() && interval >= 0.0) {
+        if buttons.is_empty() || !valid_rect(first) || !(interval.is_finite() && interval >= 0.0) {
             return None;
         }
         let slider = widget.navigate("shniaga", 0)?;
@@ -117,6 +140,22 @@ impl MainLayout {
             slider_track_height,
             font_section,
             text_color,
+            background: background(xml),
+            selector_art: TextureWidget::read(
+                slider,
+                [widget.attr_f32("x", 0.0), widget.attr_f32("y", 0.0)],
+            ),
+            selector_child_y: focus_box[1],
+            version: xml
+                .navigate("static_version", 0)
+                .map_or([14.0, 740.0, 600.0, 18.0], |node| {
+                    let [x, y, _, _] = node_rect(node, [0.0; 2]);
+                    [x, y, 600.0, 18.0]
+                }),
+            disclaimer: xml
+                .navigate("static_disclaimer", 0)
+                .map(|node| node_rect(node, [0.0; 2]))
+                .filter(|rect| valid_rect(*rect)),
         })
     }
 
@@ -145,18 +184,109 @@ impl MainLayout {
     }
 }
 
+pub(super) struct TextureWidget {
+    pub rect: Rect,
+    pub name: String,
+    source: Option<Rect>,
+    tint: [f32; 4],
+}
+
+impl TextureWidget {
+    pub fn read(node: &XmlNode, origin: [f32; 2]) -> Option<Self> {
+        let texture = node.navigate("texture", 0)?;
+        let name = texture.text.trim();
+        (!name.is_empty()).then(|| Self {
+            rect: node_rect(node, origin),
+            name: name.to_owned(),
+            source: Some(node_rect(texture, [0.0; 2])).filter(|rect| valid_rect(*rect)),
+            tint: ["r", "g", "b", "a"]
+                .map(|key| texture.attr_i32(key, 255).clamp(0, 255) as f32 / 255.0),
+        })
+    }
+
+    pub fn draw(&self, art: &mut MenuArt<'_>, rect: Rect) -> bool {
+        art.draw(&self.name, rect, self.source, self.tint)
+    }
+}
+
+fn background(xml: &XmlDocument) -> Vec<TextureWidget> {
+    let Some(node) = xml.navigate("background", 0) else {
+        return Vec::new();
+    };
+    let [x, y, _, _] = node_rect(node, [0.0; 2]);
+    node.children_named("auto_static")
+        .filter_map(|child| TextureWidget::read(child, [x, y]))
+        .collect()
+}
+
+pub(super) struct MenuArt<'a> {
+    pub renderer: &'a mut Dx12Renderer,
+    pub vfs: Option<&'a VirtualFileSystem>,
+    pub atlas: Option<&'a UiTextureAtlasMap>,
+    pub vp: UiViewport,
+}
+
+impl MenuArt<'_> {
+    pub fn draw(&mut self, name: &str, rect: Rect, source: Option<Rect>, tint: [f32; 4]) -> bool {
+        let region = self.atlas.and_then(|atlas| atlas.get(name));
+        let path = region.map_or_else(
+            || xray_formats::thm::texture_stem_to_dds_vpath(name),
+            |region| region.dds_vpath(),
+        );
+        let Ok(index) = crate::render_bridge::load_vfs_texture(self.renderer, self.vfs, &path)
+        else {
+            return false;
+        };
+        let Some(texture) = self.renderer.get_texture_by_index(index) else {
+            return false;
+        };
+        let desc = unsafe { texture.resource.GetDesc() };
+        let (w, h) = (desc.Width as f32, desc.Height as f32);
+        let uv = source.map_or_else(
+            || {
+                region.map_or(
+                    [
+                        0.0,
+                        0.0,
+                        texture.width as f32 / w,
+                        texture.height as f32 / h,
+                    ],
+                    |region| region.uv_rect(w, h),
+                )
+            },
+            |[x, y, width, height]| [x / w, y / h, (x + width) / w, (y + height) / h],
+        );
+        self.renderer
+            .ui_draw_textured_rect(self.vp.virtual_to_screen_rect(rect), uv, index, tint);
+        true
+    }
+}
+
 pub(super) struct OptionsLayout {
     pub panel: Rect,
-    pub heading: Rect,
-    pub category: Rect,
     pub area: Rect,
-    pub status: [Rect; 2],
-    pub rows: [Rect; 6],
+    pub header: Rect,
+    pub header_text: Rect,
+    pub header_lines: [Option<TextureWidget>; 2],
+    pub header_spacing: f32,
+    pub trees: [Rect; 2],
+    pub tree_label: Rect,
+    pub tree_pitch: f32,
+    pub row_height: f32,
+    pub caption: Rect,
+    pub list: Rect,
+    pub track: Rect,
+    pub track_value: Rect,
+    pub radio: Rect,
+    pub check: Rect,
+    pub buttons: [TextureWidget; 4],
     pub labels: [String; 4],
     pub notification: Rect,
     pub label_font: &'static str,
     pub button_font: &'static str,
-    pub label_x: f32,
+    pub background: Vec<TextureWidget>,
+    pub frame: TextureWidget,
+    pub tab_art: String,
 }
 
 impl OptionsLayout {
@@ -165,44 +295,63 @@ impl OptionsLayout {
         let origin = [main.attr_f32("x", 0.0), main.attr_f32("y", 0.0)];
         let rect = |name| Some(node_rect(main.navigate(name, 0)?, origin));
         let area = rect("scroll")?;
-        let template = main.navigate("st", 0)?;
-        let element_height = template.attr_f32("height", 0.0);
-        let check = xml.navigate("elements:check", 0)?;
-        let mut rows = [[0.0; 4]; 6];
-        let mut status = [[0.0; 4]; 2];
-        for row in 0..2 {
-            let y = area[1] + row as f32 * element_height;
-            rows[row] = [area[0], y, area[2], element_height];
-            status[row] = node_rect(check, [area[0], y]);
-        }
+        let elements = xml.navigate("elements", 0)?;
+        let element_rect = |name| Some(node_rect(elements.navigate(name, 0)?, [0.0; 2]));
+        let slide = elements.navigate("slide", 0)?;
+        // UIOptions:Register_Slide offsets the picture by 20 virtual pixels,
+        // then Reset_opt adds another 10 pixels of space after each row.
+        let header = node_rect(slide, [area[0], area[1] + 20.0]);
+        let header_text = node_rect(slide.navigate("txt", 0)?, [header[0], header[1]]);
+        let row_height = main.navigate("st", 0)?.attr_f32("height", 0.0);
+        let tree_pitch = main.navigate("st_tree", 0)?.attr_f32("height", 0.0);
+        let tab = TextureWidget::read(elements.navigate("btn_list", 0)?, [0.0; 2])?;
+        let trees =
+            [rect("tree_1")?, rect("tree_2")?].map(|[x, y, _, _]| [x, y, tab.rect[2], tab.rect[3]]);
         let mut labels = ["Apply", "Reset", "Default", "Cancel"].map(str::to_owned);
-        let paths = ["btn_accept", "btn_reset", "btn_default", "btn_cancel"];
-        for (i, name) in paths.into_iter().enumerate() {
-            rows[i + 2] = rect(name)?;
-            let caption = main.navigate(name, 0)?.navigate("text", 0)?;
+        let mut buttons = Vec::new();
+        for (i, name) in ["btn_accept", "btn_reset", "btn_default", "btn_cancel"]
+            .into_iter()
+            .enumerate()
+        {
+            let node = main.navigate(name, 0)?;
+            buttons.push(TextureWidget::read(node, origin)?);
+            let caption = node.navigate("text", 0)?;
             labels[i] = localized(table, Some(caption.text.trim()), &labels[i]);
         }
         let panel = node_rect(main, [0.0, 0.0]);
-        let heading = rect("cap_1")?;
-        let mut category = rect("tree_1")?;
-        category[3] = main.navigate("st_tree", 0)?.attr_f32("height", 0.0);
         let notification = rect("notify")?;
-        if ![panel, heading, category, area, notification]
+        if ![panel, header, header_text, area, notification]
             .into_iter()
-            .chain(rows)
-            .chain(status)
+            .chain(trees)
+            .chain(buttons.iter().map(|button| button.rect))
             .all(valid_rect)
+            || !row_height.is_finite()
+            || row_height <= 0.0
+            || !tree_pitch.is_finite()
+            || tree_pitch <= 0.0
         {
             return None;
         }
         let caption = xml.navigate("elements:cap", 0)?;
         Some(Self {
             panel,
-            heading,
-            category,
             area,
-            status,
-            rows,
+            header,
+            header_text,
+            header_lines: ["line_1", "line_2"]
+                .map(|name| TextureWidget::read(slide.navigate(name, 0)?, [header[0], header[1]])),
+            header_spacing: 30.0,
+            trees,
+            tree_label: element_rect("txt_list")?,
+            tree_pitch,
+            row_height,
+            caption: element_rect("cap")?,
+            list: element_rect("list")?,
+            track: element_rect("track")?,
+            track_value: element_rect("track_value")?,
+            radio: element_rect("radio_horz")?,
+            check: element_rect("check")?,
+            buttons: buttons.try_into().ok()?,
             labels,
             notification,
             label_font: font_section(caption.navigate("text", 0)?.attr_or("font", "letterica16"))
@@ -212,7 +361,9 @@ impl OptionsLayout {
                     .attr_or("font", "letterica18"),
             )
             .unwrap_or("ui_font_letterica18_russian"),
-            label_x: caption.attr_f32("x", 0.0),
+            background: background(xml),
+            frame: TextureWidget::read(main.navigate("frame", 0)?, origin)?,
+            tab_art: tab.name,
         })
     }
 }
@@ -221,19 +372,23 @@ impl OptionsLayout {
 pub(super) struct MenuLayouts {
     pub main: Option<MainLayout>,
     pub options: Option<OptionsLayout>,
-    loaded_for: Option<(u8, bool)>,
+    loaded_for: Option<(u8, &'static str)>,
     localization: Option<LocalizationTable>,
+    pub cursor: Option<CursorSequence>,
 }
 
 impl MenuLayouts {
+    pub fn text(&self, id: &str, fallback: &str) -> String {
+        localized(self.localization.as_ref(), Some(id), fallback)
+    }
     pub fn sync(
         &mut self,
         vfs: &VirtualFileSystem,
         viewport: UiViewport,
-        single_player: bool,
+        menu_path: &'static str,
         language: &str,
     ) -> bool {
-        let mode = (viewport.screen_mode(), single_player);
+        let mode = (viewport.screen_mode(), menu_path);
         if self.loaded_for == Some(mode) {
             return false;
         }
@@ -254,16 +409,56 @@ impl MenuLayouts {
                 }
             }
             self.localization = Some(table);
+            self.cursor = CursorSequence::read(vfs);
         }
         let table = self.localization.as_ref();
         self.main = load_ui_xml_for_viewport_from_vfs(vfs, "ui_mm_main.xml", &viewport)
             .ok()
-            .and_then(|doc| MainLayout::read(&doc, table, single_player));
+            .and_then(|doc| MainLayout::read(&doc, table, menu_path));
         self.options = load_ui_xml_for_viewport_from_vfs(vfs, "ui_options.xml", &viewport)
             .ok()
             .and_then(|doc| OptionsLayout::read(&doc, table));
         self.loaded_for = Some(mode);
         true
+    }
+}
+
+pub(super) struct CursorSequence {
+    frames: Vec<String>,
+    fps: u32,
+    ping_pong: bool,
+    start: std::time::Instant,
+}
+
+impl CursorSequence {
+    fn read(vfs: &VirtualFileSystem) -> Option<Self> {
+        let text = vfs
+            .read_to_string_lossy("textures/ui/ui_ani_cursor.seq")
+            .ok()?;
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first = lines.next()?;
+        let ping_pong = first.eq_ignore_ascii_case("cycled");
+        let fps = if ping_pong { lines.next()? } else { first }
+            .parse()
+            .ok()
+            .filter(|fps| (1..=1000).contains(fps))?;
+        let frames = lines
+            .filter(|name| vfs.exists(&xray_formats::thm::texture_stem_to_dds_vpath(name)))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        (!frames.is_empty()).then(|| Self {
+            frames,
+            fps,
+            ping_pong,
+            start: std::time::Instant::now(),
+        })
+    }
+
+    pub fn frame(&self) -> &str {
+        let n = self.frames.len();
+        let frame = (self.start.elapsed().as_millis() / u128::from(1000 / self.fps)) as usize;
+        let index = frame % if self.ping_pong { 2 * n } else { n };
+        &self.frames[if index < n { index } else { 2 * n - index - 1 }]
     }
 }
 
@@ -351,13 +546,16 @@ mod tests {
                 </menu_main_single>
             </w>"#,
         ).unwrap();
-        let layout = MainLayout::read(&xml, None, true).unwrap();
+        let layout = MainLayout::read(&xml, None, "menu_main_single").unwrap();
         let names = layout
             .buttons
             .iter()
             .map(|(_, label)| label.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["Return to game", "Exit to Windows", "Options"]);
+        assert_eq!(
+            names,
+            ["Return to game", "Save game", "Exit to Windows", "Settings"]
+        );
         assert_eq!(layout.row(0), [317.0, 400.0, 172.0, 20.0]);
         assert_eq!(layout.row(2), [317.0, 448.0, 172.0, 20.0]);
         assert_eq!(layout.selector(2), [332.0, 449.0, 118.0, 19.0]);

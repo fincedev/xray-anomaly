@@ -11,13 +11,13 @@ use crate::alife_manager::{AlifeManager, EntityRole};
 use crate::camera::FirstPersonCamera;
 use crate::hud_weapon::{HudWeaponController, WeaponState};
 use crate::input::{Action, EngineInput};
-use crate::level_transition::{canonical_level_name, LevelTransitionManager};
+use crate::level_transition::{canonical_level_name, resolve_level_vfs_dir, LevelTransitionManager};
 use crate::physics::StalkerController;
 use crate::render_bridge::{HudOverlayState, RenderBridge, RenderBridgeConfig};
 use crate::timer::EngineTimer;
 use crate::ui_inventory::{InventoryManager, ItemGridIndex};
 use crate::ui_pda::PdaManager;
-use crate::ui_pause::{Extras, MenuOutcome, PauseMenu};
+use crate::ui_pause::{Extras, MenuOutcome, MenuSettings, PauseMenu};
 use crate::window::{EngineWindow, WindowConfig};
 use crate::world_loader::{LevelLoadConfig, LoadedWorld, WorldLoader};
 use xray_audio::{AudioListener, AudioManager, AudioManagerConfig};
@@ -235,27 +235,91 @@ impl EngineRuntime {
 
     /// Load rewrite-owned preferences after establishing the installed Anomaly defaults.
     pub fn load_extras_preferences(&mut self, path: std::path::PathBuf) {
-        let defaults = Extras {
-            backpack_animations: true,
-            item_picker: self.inventory.item_picker_enabled(),
+        let defaults = MenuSettings {
+            extras: Extras {
+                backpack_animations: true,
+                item_picker: self.inventory.item_picker_enabled(),
+            },
+            fov: self.hud_weapon.base_world_fov_deg,
+            hud_fov: self.hud_weapon.base_hud_fov_factor,
+            visibility_scale: self.visibility_scale,
+            vsync: self.config.vsync,
+            borderless: self.window.is_borderless(),
+            ..Default::default()
         };
-        let extras = self.pause_menu.configure(defaults, Some(path));
-        self.apply_extras(extras);
+        let settings = self.pause_menu.configure(defaults, Some(path));
+        if let Err(error) = self.apply_menu_settings(settings) {
+            eprintln!("[options] Could not apply saved settings: {error}");
+            let _ = self.apply_menu_settings(defaults);
+            self.pause_menu.sync_screen_mode(self.window.is_borderless());
+        }
     }
 
-    fn apply_extras(&mut self, extras: Extras) {
-        self.backpack_animations = extras.backpack_animations;
-        self.inventory.set_item_picker_enabled(extras.item_picker);
+    fn apply_menu_settings(&mut self, settings: MenuSettings) -> windows::core::Result<()> {
+        if self.config.window.visible && self.window.is_borderless() != settings.borderless {
+            self.window.toggle_fullscreen()?;
+            self.inventory.fit_bag_to_viewport(self.window.width(), self.window.height());
+        }
+        self.backpack_animations = settings.extras.backpack_animations;
+        self.inventory.set_item_picker_enabled(settings.extras.item_picker);
+        self.camera.fov_deg = settings.fov;
+        self.hud_weapon.base_world_fov_deg = settings.fov;
+        self.hud_weapon.base_hud_fov_factor = settings.hud_fov;
+        self.visibility_scale = settings.visibility_scale;
+        self.config.vsync = settings.vsync;
+        self.audio.set_master_volume(settings.master_volume);
+        Ok(())
     }
 
     fn render_pause_menu(&mut self) -> windows::core::Result<()> {
         if let (Some(renderer), Some(bridge)) = (&mut self.renderer, &mut self.render_bridge) {
             renderer.begin_frame()?;
             bridge.render_pause_menu(
-                renderer, &self.pause_menu, self.vfs.as_deref(), self.network.is_none(),
+                renderer, &self.pause_menu, self.vfs.as_deref(), self.network.is_none(), self.input.mouse_position(),
             )?;
             renderer.end_frame(self.config.vsync)?;
         }
+        Ok(())
+    }
+
+    /// Open the title menu before any level has been started.
+    pub fn show_main_menu(&mut self) {
+        self.pause_menu.open_title();
+        self.pause_menu.refresh_saves(self.vfs.as_deref());
+        self.audio.set_gameplay_paused(true);
+        self.input.set_cursor_locked(false);
+    }
+
+    /// Shared level and save entry point for the launcher and title menu.
+    pub fn start_game_from_vfs(
+        &mut self,
+        vfs: &VirtualFileSystem,
+        level: Option<String>,
+        save: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut alife = save.map(|path| AlifeManager::load_from_vfs(vfs, path)).transpose()?.unwrap_or_default();
+        if save.is_some() {
+            alife.restore_game_graph(vfs);
+        }
+        let level_dir = level.unwrap_or_else(|| {
+            let level = alife.level_name.as_str();
+            let level = if level.is_empty() {
+                alife.graph_and_quests.graph_mappings.iter()
+                    .find(|mapping| !mapping.level_name.is_empty())
+                    .map_or("l01_escape", |mapping| mapping.level_name.as_str())
+            } else {
+                level
+            };
+            resolve_level_vfs_dir(Some(vfs), level)
+        });
+        let config = LevelLoadConfig { level_dir, ..Default::default() };
+        eprintln!("[engine] Loading level from VFS: {}", config.level_dir);
+        self.load_world_with_alife(vfs, &config, save, alife)?;
+        eprintln!("[engine] Level loaded and synced to GPU successfully");
+        self.pause_menu.close();
+        self.audio.set_gameplay_paused(false);
+        self.input.set_cursor_locked(self.config.window.visible);
+        self.timer.skip_frame();
         Ok(())
     }
 
@@ -517,6 +581,7 @@ impl EngineRuntime {
         {
             eprintln!("[window] Could not toggle fullscreen: {err}");
         }
+        self.pause_menu.sync_screen_mode(self.window.is_borderless());
 
         // Monolith continues simulation while inactive and skips submitting frames.
         let render_active = !self.config.window.visible || self.window.is_foreground();
@@ -556,20 +621,50 @@ impl EngineRuntime {
                 }
                 MenuOutcome::Resume => {
                     self.audio.set_gameplay_paused(false);
-                    self.window.set_menu_cursor(false);
+                    self.window.set_menu_cursor(false, false);
                     self.input.set_cursor_locked(true);
                     self.timer.skip_frame();
                     return Ok(true);
                 }
-                MenuOutcome::Apply(extras) => self.apply_extras(extras),
+                MenuOutcome::Apply(settings) => {
+                    let previous = self.pause_menu.settings();
+                    let result = self.apply_menu_settings(settings)
+                        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+                        .and_then(|()| Ok(self.pause_menu.save_settings()?));
+                    if let Err(error) = result {
+                        eprintln!("[options] Could not apply settings: {error}");
+                        if let Err(error) = self.apply_menu_settings(previous) {
+                            eprintln!("[options] Could not restore settings: {error}");
+                        }
+                        self.pause_menu.settings_failed();
+                    }
+                    return Ok(true);
+                }
+                MenuOutcome::Start(save) => {
+                    if let Some(vfs) = self.vfs.clone()
+                        && let Err(error) = self.start_game_from_vfs(&vfs, None, save.as_deref())
+                    {
+                        eprintln!("[engine] Could not start game: {error}");
+                        self.pause_menu.load_failed("Could not load the game. See the engine log.".to_owned());
+                    }
+                    return Ok(true);
+                }
+                MenuOutcome::Title => {
+                    self.world = None;
+                    self.alife = None;
+                    self.network = None;
+                    self.show_main_menu();
+                    return Ok(true);
+                }
                 MenuOutcome::Stay => {}
             }
         } else if open_pause_menu {
             self.pause_menu.open();
+            self.pause_menu.refresh_saves(self.vfs.as_deref());
             self.audio.set_gameplay_paused(true);
         }
         let menu_open = self.pause_menu.is_open();
-        self.window.set_menu_cursor(menu_open);
+        self.window.set_menu_cursor(menu_open, self.pause_menu.has_native_cursor());
         if menu_open && self.network.is_none() {
             self.input.set_cursor_locked(false);
             self.timer.skip_frame();
