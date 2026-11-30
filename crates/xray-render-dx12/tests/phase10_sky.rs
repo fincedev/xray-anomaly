@@ -446,13 +446,25 @@ fn test_skybox_occlusion_by_foreground_geometry() {
         ..Default::default()
     };
     renderer.draw_sky(&push).expect("draw_sky failed");
+    let mut camera = identity_camera();
+    let mut far_world = camera.view;
+    far_world[3][0] = 1000.0;
+    let lighting = [
+        [0.25, 0.25, 0.25, 0.0],
+        [0.0; 4],
+        [0.25, 0.25, 0.25, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+    ];
+    renderer.update_transforms(&[far_world, camera.view, lighting]).unwrap();
+    camera.set_hud_draw_layout(Some(2));
+    renderer.update_camera(&camera).unwrap();
     // The cutout rejects low alpha. The lens blends, and the dot behind it still passes depth.
-    renderer.draw_hud_mesh_with_material(front_quad, Some(dot), u32::MAX, 0, HudBlend::Opaque, Some(128)).unwrap();
-    renderer.draw_hud_mesh_with_material(front_quad, Some(lens), u32::MAX, 0, HudBlend::Alpha, Some(0)).unwrap();
-    renderer.draw_hud_mesh_with_material(rear_quad, Some(dot), u32::MAX, 0, HudBlend::Additive, Some(0)).unwrap();
+    renderer.draw_hud_mesh_with_material(front_quad, Some(dot), 0, 0, HudBlend::Opaque, Some(128)).unwrap();
+    renderer.draw_hud_mesh_with_material(front_quad, Some(lens), 0, 0, HudBlend::Alpha, Some(0)).unwrap();
+    renderer.draw_hud_mesh_with_material(rear_quad, Some(dot), 0, 0, HudBlend::Additive, Some(0)).unwrap();
     // A back-facing layer must not add a second copy of the lens or reticle.
-    renderer.draw_hud_mesh_with_material(backface, Some(lens), u32::MAX, 0, HudBlend::Alpha, Some(0)).unwrap();
-    renderer.draw_hud_mesh_with_material(backface, Some(dot), u32::MAX, 0, HudBlend::Additive, Some(0)).unwrap();
+    renderer.draw_hud_mesh_with_material(backface, Some(lens), 0, 0, HudBlend::Alpha, Some(0)).unwrap();
+    renderer.draw_hud_mesh_with_material(backface, Some(dot), 0, 0, HudBlend::Additive, Some(0)).unwrap();
 
     let cmd = renderer.current_cmd_list.as_ref().unwrap();
     let backbuffer = renderer.swapchain.as_ref().unwrap().current_backbuffer_resource();
@@ -497,7 +509,7 @@ fn test_skybox_occlusion_by_foreground_geometry() {
         center_px, corner_px
     );
 
-    for (actual, expected) in center_px[..3].iter().zip([64, 127, 128]) {
+    for (actual, expected) in center_px[..3].iter().zip([64, 127, 64]) {
         assert!(actual.abs_diff(expected) <= 1, "unexpected HUD blend: {center_px:?}");
     }
 

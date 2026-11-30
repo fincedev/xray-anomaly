@@ -37,6 +37,15 @@ pub struct CameraConstants {
     pub padding: [f32; 12],
 }
 
+impl CameraConstants {
+    /// HUD draws address a world matrix followed by a precomposed clip matrix.
+    /// The optional lighting matrix contains ambient, hemisphere, sun color and sun direction.
+    pub fn set_hud_draw_layout(&mut self, model_light_index: Option<usize>) {
+        self.padding[0] = 1.0;
+        self.padding[1] = model_light_index.map_or(0.0, |index| (index + 1) as f32);
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<XRayVertex>() == 44);
 const _: () = assert!(std::mem::offset_of!(HudVertex, bitangent) == 44);
 const _: () = assert!(std::mem::size_of::<HudVertex>() == 56);

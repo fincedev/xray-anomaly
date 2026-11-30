@@ -278,6 +278,18 @@ impl GeometryPipeline {
                 return Err(failure());
             }
         };
+        let alpha_vs = compiler.compile(&ShaderCompileRequest::new(
+            source, "vs_hud_model_lq", ShaderTarget::Vertex6_0,
+        )).map_err(|error| {
+            eprintln!("[GeometryPipeline] HUD model vertex shader compile failed: {error:?}");
+            failure()
+        })?;
+        let alpha_ps = compiler.compile(&ShaderCompileRequest::new(
+            source, "ps_hud_model_lq", ShaderTarget::Pixel6_0,
+        )).map_err(|error| {
+            eprintln!("[GeometryPipeline] HUD model pixel shader compile failed: {error:?}");
+            failure()
+        })?;
         let layout = [
             (s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0),
             (s!("NORMAL"), DXGI_FORMAT_R32G32B32_FLOAT, 12),
@@ -379,7 +391,18 @@ impl GeometryPipeline {
         blend.BlendEnable = true.into();
         blend.SrcBlend = D3D12_BLEND_SRC_ALPHA;
         blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        let (vs_main, ps_main) = (desc.VS, desc.PS);
+        desc.VS = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: alpha_vs.as_ptr().cast(),
+            BytecodeLength: alpha_vs.len(),
+        };
+        desc.PS = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: alpha_ps.as_ptr().cast(),
+            BytecodeLength: alpha_ps.len(),
+        };
         let hud_alpha_pso = unsafe { device.CreateGraphicsPipelineState(&desc) };
+        desc.VS = vs_main;
+        desc.PS = ps_main;
         desc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
         let hud_additive_pso = unsafe { device.CreateGraphicsPipelineState(&desc) };
         unsafe {

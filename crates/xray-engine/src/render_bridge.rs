@@ -40,7 +40,7 @@ use xray_formats::details::{
 use xray_formats::hom::{frustum_planes, ClipFrustum};
 use xray_formats::lighting::{HEMI_SAMPLE_DIRS, LightTrackConfig, ObjectLightTracker};
 use xray_formats::ogf::{
-    matrix_mul_44, matrix_set_xyz_translate, matrix_transform_point, vector_generate_orthonormal_basis, OgfModel,
+    matrix_mul_43, matrix_mul_44, matrix_set_xyz_translate, matrix_transform_point, vector_generate_orthonormal_basis, OgfModel,
     OgfVisualType, StaticVertex, XRayMatrix, XRAY_IDENTITY_MATRIX,
 };
 use xray_formats::postprocess::{LuminanceConfig, TonemapParams};
@@ -1030,12 +1030,16 @@ impl RenderBridge {
         }
         let mut batch = HudDrawBatch {
             camera: weapon.build_hud_camera_constants(camera),
-            transforms: Vec::with_capacity(parts.len()),
+            transforms: Vec::with_capacity(parts.len() * 2 + 1),
             draws: Vec::with_capacity(parts.len()),
         };
         for part in parts {
             let transform_index = batch.transforms.len() as u32;
             batch.transforms.push(part.world_transform);
+            // Monolith binds m_WVP, composing view and model transforms before
+            // rasterization so local vertices retain precision near the camera.
+            let model_view = matrix_mul_43(&batch.camera.view, &part.world_transform);
+            batch.transforms.push(matrix_mul_44(&batch.camera.proj, &model_view));
             let material = part.shader.as_deref()
                 .and_then(|name| self.hud_materials.as_ref()?.get(name))
                 .copied()
@@ -1049,6 +1053,7 @@ impl RenderBridge {
             );
             batch.draws.push(HudDrawItem { part, textures, material, transform_index, order });
         }
+        batch.camera.set_hud_draw_layout(None);
         batch.draws.sort_by(|a, b| a.order.0.cmp(&b.order.0).then_with(|| a.order.1.total_cmp(&b.order.1)));
         Some(batch)
     }
@@ -1257,7 +1262,7 @@ impl RenderBridge {
             self.config.volumetric_shafts,
         );
         let is_aiming_ads = hud_weapon.as_ref().is_some_and(|hw| hw.state == WeaponState::Aiming);
-        let hud_draws = hud_weapon.as_deref_mut()
+        let mut hud_draws = hud_weapon.as_deref_mut()
             .and_then(|weapon| self.prepare_hud_draws(renderer, weapon, camera, vfs));
 
         // ---------------------------------------------------------------------
@@ -1628,7 +1633,19 @@ impl RenderBridge {
         }
 
         // e.7 Forward HUD passes for scope glass and additive reticles.
-        if let Some(batch) = &hud_draws {
+        if let Some(batch) = &mut hud_draws {
+            if let Some(weather) = env {
+                let ambient = weather.ambient_color.map(|channel| 2.0 * channel);
+                let hemi = weather.hemi_color.map(|channel| 1.5 * self.hud_light_tracker.hemi_smooth * channel);
+                let sun = weather.sun_color.map(|channel| 1.5 * self.hud_light_tracker.sun_smooth * channel);
+                batch.camera.set_hud_draw_layout(Some(batch.transforms.len()));
+                batch.transforms.push([
+                    [ambient[0], ambient[1], ambient[2], 0.0],
+                    [hemi[0], hemi[1], hemi[2], 0.0],
+                    [sun[0], sun[1], sun[2], 0.0],
+                    [-weather.sun_dir[0], -weather.sun_dir[1], -weather.sun_dir[2], 0.0],
+                ]);
+            }
             stats.hud_weapon_draws += self.draw_hud_pass(renderer, batch, Some(stats.combine_light_count))?;
         }
 

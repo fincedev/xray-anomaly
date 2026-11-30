@@ -93,6 +93,7 @@ struct PSInput
     float3 tangent : TANGENT;
     float3 bitangent : BINORMAL;
     float4 world_pos : TEXCOORD1;
+    float3 model_light : COLOR0;
 };
 
 // Fast depth-only prepass & shadow map rasterization vertex shader
@@ -134,12 +135,19 @@ PSInput vs_main(VSInput input)
         world_tangent = input.tangent;
     }
 
-    output.position = mul(view_proj, world_pos);
+    // The HUD uploads adjacent world and Monolith m_WVP matrices per draw.
+    // Apply the latter directly so large level coordinates do not round the
+    // vertices before the view transform brings them back to the camera.
+    if (padding[0].x != 0.0 && transform_index != 0xFFFFFFFF)
+        output.position = mul(local_pos, load_transform(transform_index + 1));
+    else
+        output.position = mul(view_proj, world_pos);
     output.normal = world_normal;
     output.uv = input.uv;
     output.tangent = world_tangent;
     output.bitangent = cross(world_normal, world_tangent);
     output.world_pos = world_pos;
+    output.model_light = 0.0;
     return output;
 }
 
@@ -149,6 +157,21 @@ PSInput vs_hud_gbuffer(VSInput input, float3 bitangent : BINORMAL)
     output.bitangent = transform_index != 0xFFFFFFFF
         ? mul(bitangent, (float3x3)load_transform(transform_index))
         : bitangent;
+    return output;
+}
+
+PSInput vs_hud_model_lq(VSInput input)
+{
+    PSInput output = vs_main(input);
+    if (padding[0].y >= 1.0)
+    {
+        float4x4 light = load_transform((uint)padding[0].y - 1);
+        float3 normal = normalize(output.normal);
+        // R4 calc_model_lq_lighting computes this at vertices. The uploaded
+        // colors already include the pass's 2x scale and object light factors.
+        output.model_light = light[0].xyz + light[1].xyz * max(0.0, normal.y)
+            + light[2].xyz * saturate(dot(normal, light[3].xyz));
+    }
     return output;
 }
 
@@ -267,6 +290,17 @@ float4 ps_main(PSInput input) : SV_Target0
         return float4(sun_lit + base_color * dynamic_light_accum, 1.0);
     }
     return float4(base_color, 1.0);
+}
+
+float4 ps_hud_model_lq(PSInput input) : SV_Target0
+{
+    if (padding[0].y < 1.0 || albedo_index == 0xFFFFFFFF)
+        return ps_main(input);
+
+    float4 albedo = g_textures[NonUniformResourceIndex(albedo_index)].Sample(g_sampler, input.uv);
+    if (custom_param3 <= 255 && albedo.a <= (float)custom_param3 / 255.0)
+        discard;
+    return float4(albedo.rgb * input.model_light, albedo.a);
 }
 
 struct GBufferOutput
