@@ -610,17 +610,29 @@ impl WorldLoader {
         vfs: &VirtualFileSystem,
         config: &LevelLoadConfig,
     ) -> Result<LoadedWorld, WorldLoadError> {
+        Self::load_with_stages(vfs, config, |_| Ok(()))
+    }
+
+    pub(crate) fn load_with_stages<E: From<WorldLoadError>>(
+        vfs: &VirtualFileSystem,
+        config: &LevelLoadConfig,
+        mut stage: impl FnMut(crate::loading_screen::LoadStage) -> Result<(), E>,
+    ) -> Result<LoadedWorld, E> {
+        use crate::loading_screen::LoadStage;
+
+        stage(LoadStage::LevelHeader)?;
         let level_data = match load_level_from_vfs(vfs, &config.level_dir) {
             Ok(data) => data,
             Err(AssetLoadError::Vfs(VfsError::FileNotFound)) => {
                 return Err(WorldLoadError::MissingRequiredFile {
                     level_dir: config.level_dir.clone(),
                     file: "level",
-                });
+                }.into());
             }
-            Err(e) => return Err(WorldLoadError::Asset(e)),
+            Err(e) => return Err(WorldLoadError::Asset(e).into()),
         };
 
+        stage(LoadStage::Geometry)?;
         let level_geom = load_optional(|| load_level_geometry_from_vfs(vfs, &config.level_dir))?;
         let level_geomx = if config.load_fastpath_geom {
             let geomx_path = format!(
@@ -643,6 +655,7 @@ impl WorldLoader {
             .next()
             .filter(|s| !s.is_empty() && !s.starts_with('$'));
 
+        stage(LoadStage::LevelData)?;
         let (
             hom,
             details,
@@ -675,6 +688,7 @@ impl WorldLoader {
             (None, None, None, None, None, None, None, None, None, None, None, None)
         };
 
+        stage(LoadStage::Visuals)?;
         let visual_meshes = if config.resolve_visual_meshes {
             resolve_level_visuals(
                 vfs,

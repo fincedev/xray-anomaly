@@ -419,6 +419,45 @@ fn test_world_loader_and_weather_cycle_from_vfs() {
 }
 
 #[test]
+fn test_save_load_presents_loading_stages() {
+    let temp = make_temp_gamedata("loading_screen");
+    let level_dir = temp.0.join("levels/l01_escape");
+    let save_dir = temp.0.join("savedgames");
+    fs::create_dir_all(&level_dir).unwrap();
+    fs::create_dir_all(&save_dir).unwrap();
+    let (level_bytes, geom_bytes, cform_bytes) = build_synthetic_level_bytes();
+    fs::write(level_dir.join("level"), level_bytes).unwrap();
+    fs::write(level_dir.join("level.geom"), geom_bytes).unwrap();
+    fs::write(level_dir.join("level.cform"), cform_bytes).unwrap();
+    let (scop, _) = build_sample_scop_and_scoc();
+    fs::write(save_dir.join("loading_test.scop"), scop.to_bytes().unwrap()).unwrap();
+
+    let mut vfs = VirtualFileSystem::new();
+    vfs.mount_loose_dir(&temp.0);
+    let config = EngineConfig {
+        window: WindowConfig { visible: false, width: 320, height: 240, ..Default::default() },
+        vsync: false,
+        ..Default::default()
+    };
+    let Ok(mut runtime) = EngineRuntime::new(config, true) else {
+        assert!(std::env::var_os("XRAY_REQUIRE_PHASE_D_GPU").is_none());
+        return;
+    };
+    runtime.show_main_menu();
+    let first_frame = runtime.renderer.as_ref().unwrap().stats().frame_index;
+    let missing = runtime.start_game_from_vfs(&vfs, None, Some("savedgames/missing.scop"));
+    assert!(missing.is_err());
+    assert!(runtime.world.is_none());
+    let after_failure = runtime.renderer.as_ref().unwrap().stats().frame_index;
+    assert_eq!(after_failure, first_frame + 1, "show the loading screen before reading the save");
+
+    runtime.start_game_from_vfs(&vfs, None, Some("savedgames/loading_test.scop")).unwrap();
+    let after_load = runtime.renderer.as_ref().unwrap().stats().frame_index;
+    assert_eq!(after_load, after_failure + 9, "present each actual loading stage");
+    assert!(runtime.alife.as_ref().unwrap().host_actor().is_some());
+}
+
+#[test]
 fn test_alife_manager_scop_scoc_and_coop_runtime_loop() {
     let temp = make_temp_gamedata("alife_runtime");
     let level_dir = temp.0.join("levels").join("l01_escape");

@@ -319,7 +319,23 @@ impl EngineRuntime {
         level: Option<String>,
         save: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let result = self.start_game_with_loading_screen(vfs, level, save);
+        self.timer.skip_frame();
+        if self.running { result } else { Ok(()) }
+    }
+
+    fn start_game_with_loading_screen(
+        &mut self,
+        vfs: &VirtualFileSystem,
+        level: Option<String>,
+        save: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::loading_screen::{LoadingScreen, LoadStage};
+
+        let mut loading = self.renderer.is_some().then(LoadingScreen::default);
+        self.present_loading(vfs, loading.as_mut(), LoadStage::ReadSave)?;
         let mut alife = save.map(|path| AlifeManager::load_from_vfs(vfs, path)).transpose()?.unwrap_or_default();
+        self.present_loading(vfs, loading.as_mut(), LoadStage::ResolveLevel)?;
         if save.is_some() {
             alife.restore_game_graph(vfs);
         }
@@ -334,14 +350,42 @@ impl EngineRuntime {
             };
             resolve_level_vfs_dir(Some(vfs), level)
         });
+        if let Some(screen) = &mut loading {
+            screen.set_level(vfs, &level_dir, self.inventory.ui_language());
+        }
         let config = LevelLoadConfig { level_dir, ..Default::default() };
         eprintln!("[engine] Loading level from VFS: {}", config.level_dir);
-        self.load_world_with_alife(vfs, &config, save, alife)?;
+        self.load_world(vfs, &config, save, alife, loading.as_mut())?;
+        self.present_loading(vfs, loading.as_mut(), LoadStage::Ready)?;
         eprintln!("[engine] Level loaded and synced to GPU successfully");
         self.pause_menu.close();
         self.audio.set_gameplay_paused(false);
         self.input.set_cursor_locked(self.config.window.visible);
-        self.timer.skip_frame();
+        Ok(())
+    }
+
+    fn present_loading(
+        &mut self,
+        vfs: &VirtualFileSystem,
+        screen: Option<&mut crate::loading_screen::LoadingScreen>,
+        stage: crate::loading_screen::LoadStage,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (Some(screen), Some(renderer)) = (screen, &mut self.renderer) else {
+            return Ok(());
+        };
+        if !self.window.poll_events(&mut self.input) {
+            self.running = false;
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        let (width, height) = (self.window.width(), self.window.height());
+        if (renderer.width, renderer.height) != (width, height) {
+            renderer.resize(width, height)?;
+            self.camera.resize(width, height);
+            self.inventory.fit_bag_to_viewport(width, height);
+        }
+        renderer.begin_frame()?;
+        screen.draw(renderer, vfs, stage)?;
+        renderer.end_frame(self.config.vsync)?;
         Ok(())
     }
 
@@ -578,9 +622,25 @@ impl EngineRuntime {
         vfs: &VirtualFileSystem,
         level_config: &LevelLoadConfig,
         scop_vpath: Option<&str>,
-        mut alife: AlifeManager,
+        alife: AlifeManager,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut world = WorldLoader::load_from_vfs(vfs, level_config)?;
+        self.load_world(vfs, level_config, scop_vpath, alife, None)
+    }
+
+    fn load_world(
+        &mut self,
+        vfs: &VirtualFileSystem,
+        level_config: &LevelLoadConfig,
+        scop_vpath: Option<&str>,
+        mut alife: AlifeManager,
+        mut loading: Option<&mut crate::loading_screen::LoadingScreen>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::loading_screen::LoadStage;
+
+        let mut world = WorldLoader::load_with_stages(vfs, level_config, |stage| {
+            self.present_loading(vfs, loading.as_deref_mut(), stage)
+        })?;
+        self.present_loading(vfs, loading.as_deref_mut(), LoadStage::RestoreActor)?;
         if self.item_grid_index.is_none()
             && let Some(mounted_vfs) = self.vfs.clone()
         {
@@ -631,6 +691,7 @@ impl EngineRuntime {
             }
         }
 
+        self.present_loading(vfs, loading, LoadStage::Upload)?;
         self.sync_world_to_gpu(Some(vfs))?;
         Ok(())
     }

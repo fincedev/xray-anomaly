@@ -2009,7 +2009,7 @@ fn load_vfs_texture_mips(
         .map_err(|e| format!("GPU upload {key} from {source:?}: {e:?}"))
 }
 
-fn load_ui_font(
+pub(crate) fn load_ui_font(
     renderer: &mut Dx12Renderer,
     vfs: &VirtualFileSystem,
     fonts: &xray_core::ltx_loader::OwnedLtxDocument,
