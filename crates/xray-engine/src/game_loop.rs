@@ -604,11 +604,16 @@ impl EngineRuntime {
         }
 
         if self.config.window.visible && self.input.is_key_just_pressed(EngineInput::VK_F11)
-            && let Err(err) = self.window.toggle_fullscreen()
         {
-            eprintln!("[window] Could not toggle fullscreen: {err}");
+            match self.window.toggle_fullscreen() {
+                Ok(()) => {
+                    if let Err(err) = self.pause_menu.save_screen_mode(self.window.is_borderless()) {
+                        eprintln!("[options] Could not save screen mode: {err}");
+                    }
+                }
+                Err(err) => eprintln!("[window] Could not toggle fullscreen: {err}"),
+            }
         }
-        self.pause_menu.sync_screen_mode(self.window.is_borderless());
 
         // Monolith continues simulation while inactive and skips submitting frames.
         let render_active = !self.config.window.visible || self.window.is_foreground();

@@ -47,6 +47,31 @@ mod tests {
         assert_eq!(menu.pending.fov, 90.0);
         assert_eq!(menu.pending.master_volume, menu.current.master_volume);
     }
+
+    #[test]
+    fn saving_screen_mode_preserves_pending_and_saved_settings() {
+        let path = std::env::temp_dir().join(format!(
+            "xray-screen-mode-{}.ltx",
+            std::process::id()
+        ));
+        let defaults = MenuSettings::default();
+        let saved = MenuSettings { fov: 85.0, ..defaults };
+        saved.save(&path).unwrap();
+
+        let mut menu = PauseMenu::default();
+        menu.configure(defaults, Some(path.clone()));
+        menu.pending.fov = 90.0;
+        for borderless in [true, false] {
+            menu.save_screen_mode(borderless).unwrap();
+            let saved = MenuSettings::load(&path, defaults).unwrap();
+            assert_eq!(saved.borderless, borderless);
+            assert_eq!(saved.fov, 85.0);
+            assert_eq!(menu.settings().borderless, borderless);
+            assert_eq!(menu.pending.borderless, borderless);
+            assert_eq!(menu.pending.fov, 90.0);
+        }
+        fs::remove_file(path).unwrap();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,6 +484,16 @@ impl PauseMenu {
             self.pending.borderless = borderless;
         }
         self.current.borderless = borderless;
+    }
+
+    pub fn save_screen_mode(&mut self, borderless: bool) -> io::Result<()> {
+        self.sync_screen_mode(borderless);
+        if let Some(path) = &self.path {
+            let mut saved = MenuSettings::load(path, self.current)?;
+            saved.borderless = borderless;
+            saved.save(path)?;
+        }
+        Ok(())
     }
 
     pub fn save_settings(&mut self) -> io::Result<()> {
