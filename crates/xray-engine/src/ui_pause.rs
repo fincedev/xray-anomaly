@@ -841,7 +841,7 @@ impl PauseMenu {
             draw_text_in(
                 renderer,
                 font,
-                concat!("X-Ray Anomaly ", env!("CARGO_PKG_VERSION")),
+                "Running on X-Ray Anomaly Engine 1.0.0",
                 vp.virtual_to_screen_rect(layout.version),
                 FontAlignment::Left,
                 [0.64, 0.64, 0.64, 1.0],

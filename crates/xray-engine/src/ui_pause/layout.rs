@@ -140,7 +140,12 @@ impl MainLayout {
             slider_track_height,
             font_section,
             text_color,
-            background: background(xml),
+            background: background(xml)
+                .into_iter()
+                .filter(|widget| {
+                    !matches!(widget.name.as_str(), r"ui\moty2018" | r"ui\moty2019" | r"ui\moty2022")
+                })
+                .collect(),
             selector_art: TextureWidget::read(
                 slider,
                 [widget.attr_f32("x", 0.0), widget.attr_f32("y", 0.0)],
