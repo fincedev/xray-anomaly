@@ -1,12 +1,7 @@
-use super::TravelPrompt;
 use crate::ui_inventory::UiFontResource;
 use crate::ui_pause::layout::{MenuArt, draw_text_in, node_rect, valid_rect};
 use xray_formats::fonts::FontAlignment;
-use xray_formats::vfs_bridge::{
-    load_localization_table_from_vfs, load_ui_xml_for_viewport_from_vfs,
-};
 use xray_formats::xml_ui::{UiViewport, XmlNode};
-use xray_vfs::VirtualFileSystem;
 
 #[derive(Debug, Clone)]
 struct DialogButton {
@@ -16,8 +11,7 @@ struct DialogButton {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct TravelDialog {
-    pub size: [u32; 2],
+pub(crate) struct MessageBox {
     panel: [f32; 4],
     panel_art: String,
     message: [f32; 4],
@@ -30,34 +24,17 @@ fn texture(node: &XmlNode) -> Option<&str> {
     Some(node.navigate("texture", 0)?.text.trim())
 }
 
-impl TravelDialog {
-    pub fn load(
-        vfs: Option<&VirtualFileSystem>,
-        prompt: &TravelPrompt,
-        size: [u32; 2],
-        language: &str,
+impl MessageBox {
+    pub fn read(
+        node: &XmlNode,
+        text: impl Fn(&str, &str) -> String,
+        message_override: Option<String>,
+        fallback_message: &str,
     ) -> Option<Self> {
-        let vfs = vfs?;
-        let vp = UiViewport::new(size[0] as f32, size[1] as f32);
-        let xml = load_ui_xml_for_viewport_from_vfs(vfs, "message_box.xml", &vp).ok()?;
-        let table = load_localization_table_from_vfs(vfs, language).ok();
-        let text = |key: &str, fallback: &str| {
-            table
-                .as_ref()
-                .map(|table| table.translate(key))
-                .filter(|value| *value != key && !value.is_empty())
-                .unwrap_or(fallback)
-                .to_owned()
-        };
-        let name = match (prompt.invitation.enabled, prompt.invitation.scripted) {
-            (false, _) => "message_box_change_level_disabled",
-            (true, true) => "message_box_yes_no",
-            (true, false) => "message_box_change_level",
-        };
-        let node = xml.navigate(name, 0)?;
         let panel = node_rect(node, [0.0; 2]);
         let origin = [panel[0], panel[1]];
-        let message = node_rect(node.navigate("message_text", 0)?, origin);
+        let message_node = node.navigate("message_text", 0)?;
+        let message = node_rect(message_node, origin);
         let button = |node_name: &str, fallback: &str| {
             let widget = node.navigate(node_name, 0)?;
             let rect = node_rect(widget, origin);
@@ -68,32 +45,23 @@ impl TravelDialog {
                 label: text(key, fallback),
             })
         };
-        let accept = if prompt.invitation.enabled {
+        let accept = if node.navigate("button_yes", 0).is_some() {
             Some(button("button_yes", "Yes")?)
         } else {
             None
         };
-        let cancel = if prompt.invitation.enabled {
+        let cancel = if accept.is_some() {
             button("button_no", "No")?
         } else {
             button("button_ok", "OK")?
         };
-        let message_text = if prompt.invitation.scripted && prompt.invitation.enabled {
-            let target = text(
-                &prompt.invitation.hint,
-                &format!("to {}", prompt.target_title),
-            );
-            text("st_level_changer_descr", "Move %s?").replace("%s", &target)
-        } else {
-            let fallback = if prompt.invitation.enabled {
-                "Move to the next area?"
-            } else {
-                "This route is closed."
-            };
-            text(&prompt.invitation.hint, fallback)
-        };
+        let message_text = message_override.unwrap_or_else(|| {
+            let key = message_node
+                .navigate("text", 0)
+                .map_or("", |text| text.text.trim());
+            text(key, fallback_message)
+        });
         (valid_rect(panel) && valid_rect(message)).then(|| Self {
-            size,
             panel,
             panel_art: texture(node).unwrap_or("ui_inGame2_message_box").to_owned(),
             message,
@@ -103,24 +71,18 @@ impl TravelDialog {
         })
     }
 
-    pub fn fallback(prompt: &TravelPrompt, size: [u32; 2]) -> Self {
+    pub fn fallback(enabled: bool, text: String) -> Self {
         let [x, y, w, h] = [173.0, 256.0, 677.0, 255.0];
-        let enabled = prompt.invitation.enabled;
         let button = |offset, label: &str| DialogButton {
             rect: [x + offset, y + 212.0, 127.0, 28.0],
             art: "ui_button_ordinary".to_owned(),
             label: label.to_owned(),
         };
         Self {
-            size,
             panel: [x, y, w, h],
             panel_art: "ui_inGame2_message_box".to_owned(),
             message: [x + 62.0, y + 28.0, 577.0, 150.0],
-            text: if enabled {
-                format!("Move to {}?", prompt.target_title)
-            } else {
-                "This route is closed.".to_owned()
-            },
+            text,
             accept: enabled.then(|| button(209.0, "Yes")),
             cancel: if enabled {
                 button(341.0, "No")
@@ -130,8 +92,7 @@ impl TravelDialog {
         }
     }
 
-    pub fn choice_at(&self, mouse: (f32, f32)) -> Option<bool> {
-        let vp = UiViewport::new(self.size[0] as f32, self.size[1] as f32);
+    pub fn choice_at(&self, vp: UiViewport, mouse: (f32, f32)) -> Option<bool> {
         let contains = |button: &DialogButton| {
             let [x, y, width, height] = vp.virtual_to_screen_rect(button.rect);
             (x..x + width).contains(&mouse.0) && (y..y + height).contains(&mouse.1)
@@ -145,7 +106,13 @@ impl TravelDialog {
         }
     }
 
-    pub fn draw(&self, art: &mut MenuArt<'_>, font: Option<&UiFontResource>) -> u32 {
+    pub fn draw(
+        &self,
+        art: &mut MenuArt<'_>,
+        font: Option<&UiFontResource>,
+        hovered: Option<bool>,
+        pressed: Option<bool>,
+    ) -> u32 {
         if !art.draw(&self.panel_art, self.panel, None, [1.0; 4]) {
             art.renderer.ui_fill_rect(
                 art.vp.virtual_to_screen_rect(self.panel),
@@ -164,9 +131,24 @@ impl TravelDialog {
             );
         }
         let mut drawn = 1;
-        for button in self.accept.iter().chain(std::iter::once(&self.cancel)) {
+        for (is_accept, button) in self
+            .accept
+            .iter()
+            .map(|button| (true, button))
+            .chain(std::iter::once((false, &self.cancel)))
+        {
             let rect = art.vp.virtual_to_screen_rect(button.rect);
-            if !art.draw(&format!("{}_e", button.art), button.rect, None, [1.0; 4]) {
+            let suffix = match (hovered == Some(is_accept), pressed == Some(is_accept)) {
+                (true, true) => "t",
+                (true, false) => "h",
+                _ => "e",
+            };
+            if !art.draw(
+                &format!("{}_{suffix}", button.art),
+                button.rect,
+                None,
+                [1.0; 4],
+            ) {
                 art.renderer.ui_fill_rect(rect, [0.22, 0.23, 0.22, 0.96]);
             }
             if let Some(font) = font {

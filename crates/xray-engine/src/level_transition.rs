@@ -19,13 +19,16 @@ use crate::input::{Action, EngineInput, MouseButton};
 use crate::physics::StalkerController;
 use crate::render_bridge::RenderBridge;
 use crate::ui_inventory::{InventoryManager, UiFontResource};
+use crate::ui_message_box::MessageBox;
 use crate::ui_pause::layout::MenuArt;
 use crate::world_loader::{LevelLoadConfig, LoadedWorld, WorldLoader};
 use xray_audio::AudioManager;
 use xray_formats::scoc::ScocFile;
 use xray_formats::scop::{ScopActorStats, ScopGraphAndQuests, ScopWeatherState};
 use xray_formats::spawns::{AlifeLevelChangerState, ServerShapeDef};
-use xray_formats::vfs_bridge::load_game_levels_from_vfs;
+use xray_formats::vfs_bridge::{
+    load_game_levels_from_vfs, load_localization_table_from_vfs, load_ui_xml_for_viewport_from_vfs,
+};
 use xray_formats::world_maps::GameLevelsConfig;
 use xray_formats::xml_ui::{UiTextureAtlasMap, UiViewport};
 use xray_net::{LevelChangeNotice, LevelChangePhase};
@@ -33,9 +36,7 @@ use xray_render_dx12::Dx12Renderer;
 use xray_vfs::VirtualFileSystem;
 
 mod routes;
-mod invitation;
 use routes::{Invitation, RejectPosition};
-use invitation::TravelDialog;
 
 /// Normalize a raw level identifier or path (e.g. `"levels\\l02_garbage"` -> `"l02_garbage"`).
 pub fn canonical_level_name(raw: &str) -> String {
@@ -389,6 +390,41 @@ pub struct TravelPrompt {
     invitation: Invitation,
 }
 
+impl TravelPrompt {
+    fn read_dialog(&self, vfs: &VirtualFileSystem, size: [u32; 2], language: &str) -> Option<MessageBox> {
+        let vp = UiViewport::new(size[0] as f32, size[1] as f32);
+        let xml = load_ui_xml_for_viewport_from_vfs(vfs, "message_box.xml", &vp).ok()?;
+        let table = load_localization_table_from_vfs(vfs, language).ok();
+        let text = |key: &str, fallback: &str| {
+            table.as_ref().map(|table| table.translate(key))
+                .filter(|value| *value != key && !value.is_empty())
+                .unwrap_or(fallback).to_owned()
+        };
+        let template = match (self.invitation.enabled, self.invitation.scripted) {
+            (false, _) => "message_box_change_level_disabled",
+            (true, true) => "message_box_yes_no",
+            (true, false) => "message_box_change_level",
+        };
+        let message = if self.invitation.scripted && self.invitation.enabled {
+            let target = text(&self.invitation.hint, &format!("to {}", self.target_title));
+            text("st_level_changer_descr", "Move %s?").replace("%s", &target)
+        } else {
+            let fallback = if self.invitation.enabled { "Move to the next area?" } else { "This route is closed." };
+            text(&self.invitation.hint, fallback)
+        };
+        MessageBox::read(xml.navigate(template, 0)?, text, Some(message), "")
+    }
+
+    fn fallback_dialog(&self) -> MessageBox {
+        let message = if self.invitation.enabled {
+            format!("Move to {}?", self.target_title)
+        } else {
+            "This route is closed.".to_owned()
+        };
+        MessageBox::fallback(self.invitation.enabled, message)
+    }
+}
+
 /// Persisted cross-level state snapshot held across `UnloadLevel -> LoadAssets`.
 #[derive(Debug, Clone)]
 struct CarriedWorldSnapshot {
@@ -522,7 +558,7 @@ pub struct LevelTransitionManager {
     invitations: BTreeMap<u16, Invitation>,
     reinvite_in: Option<f32>,
     rejected_position: Option<RejectPosition>,
-    travel_dialog: Option<TravelDialog>,
+    travel_dialog: Option<([u32; 2], MessageBox)>,
     pressed_travel_choice: Option<bool>,
     vfs_game_levels_attempted: bool,
 }
@@ -771,10 +807,11 @@ impl LevelTransitionManager {
         language: &str,
     ) {
         if let Some(prompt) = &self.active_prompt
-            && self.travel_dialog.as_ref().is_none_or(|dialog| dialog.size != size)
+            && self.travel_dialog.as_ref().is_none_or(|(dialog_size, _)| *dialog_size != size)
         {
-            self.travel_dialog = Some(TravelDialog::load(vfs, prompt, size, language)
-                .unwrap_or_else(|| TravelDialog::fallback(prompt, size)));
+            let dialog = vfs.and_then(|vfs| prompt.read_dialog(vfs, size, language))
+                .unwrap_or_else(|| prompt.fallback_dialog());
+            self.travel_dialog = Some((size, dialog));
         }
     }
 
@@ -918,7 +955,8 @@ impl LevelTransitionManager {
             return self.confirm_prompt(local_slot, networked, audio);
         }
         self.prepare_travel_dialog(None, [viewport_w, viewport_h], "eng");
-        let choice = self.travel_dialog.as_ref().and_then(|dialog| dialog.choice_at(input.mouse_position()));
+        let vp = UiViewport::new(viewport_w as f32, viewport_h as f32);
+        let choice = self.travel_dialog.as_ref().and_then(|(_, dialog)| dialog.choice_at(vp, input.mouse_position()));
         if input.is_mouse_just_pressed(MouseButton::Left) {
             self.pressed_travel_choice = choice;
         }
@@ -1456,15 +1494,15 @@ impl LevelTransitionManager {
 
         if let Some(prompt) = &self.active_prompt {
             let fallback;
-            let dialog = if let Some(dialog) = &self.travel_dialog {
+            let dialog = if let Some((_, dialog)) = &self.travel_dialog {
                 dialog
             } else {
-                fallback = TravelDialog::fallback(prompt, [width, height]);
+                fallback = prompt.fallback_dialog();
                 &fallback
             };
             drawn += dialog.draw(&mut MenuArt {
                 renderer, vfs, atlas, vp: UiViewport::new(fw, fh),
-            }, font);
+            }, font, None, None);
         }
 
         drawn

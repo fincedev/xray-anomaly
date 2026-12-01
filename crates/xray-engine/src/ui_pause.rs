@@ -237,6 +237,7 @@ pub(crate) struct PauseMenu {
     saves: Vec<(String, String)>,
     save_offset: usize,
     load_error: Option<String>,
+    quit_pressed: Option<bool>,
 }
 
 impl Default for PauseMenu {
@@ -257,6 +258,7 @@ impl Default for PauseMenu {
             saves: Vec::new(),
             save_offset: 0,
             load_error: None,
+            quit_pressed: None,
         }
     }
 }
@@ -375,16 +377,21 @@ impl PauseMenu {
                 .options
                 .as_ref()
                 .map_or("ui_font_letterica16_russian", |options| options.label_font),
-            self.layouts
-                .options
-                .as_ref()
-                .map_or("ui_font_letterica18_russian", |options| options.button_font),
+            if self.page == Page::Quit && self.layouts.quit.is_some() {
+                "ui_font_letterica18_russian"
+            } else {
+                self.layouts
+                    .options
+                    .as_ref()
+                    .map_or("ui_font_letterica18_russian", |options| options.button_font)
+            },
             "ui_font_graffiti22_russian",
         ]
     }
 
     fn show(&mut self, page: Page) {
         self.page = page;
+        self.quit_pressed = None;
         self.focused = 0;
         self.save_failed = false;
         self.load_error = None;
@@ -633,6 +640,19 @@ impl PauseMenu {
         if input.is_action_just_pressed(Action::Menu) {
             return self.back();
         }
+        let native_quit = self.page == Page::Quit && self.layouts.quit.is_some();
+        if let Some(dialog) = self.layouts.quit.as_ref().filter(|_| native_quit) {
+            let choice = dialog.choice_at(viewport([width, height]), input.mouse_position());
+            if input.is_mouse_just_pressed(MouseButton::Left) {
+                self.quit_pressed = choice;
+            }
+            if input.is_mouse_just_released(MouseButton::Left)
+                && self.quit_pressed.take() == choice
+                && let Some(accept) = choice
+            {
+                return self.activate(usize::from(accept));
+            }
+        }
         let count = self.row_count();
         if count == 0 {
             return MenuOutcome::Stay;
@@ -645,7 +665,7 @@ impl PauseMenu {
             };
             self.focus(next);
         }
-        if let Some(row) = self.shown_rows().find(|row| {
+        if !native_quit && let Some(row) = self.shown_rows().find(|row| {
             contains(
                 self.button_rect(*row, [width, height]),
                 input.mouse_position(),
@@ -765,7 +785,17 @@ impl PauseMenu {
         for widget in backdrop.into_iter().flatten() {
             widget.draw(&mut art, widget.rect);
         }
-        if self.page == Page::Main
+        if self.page == Page::Quit && let Some(dialog) = &self.layouts.quit {
+            if let Some(layout) = &self.layouts.main {
+                self.render_main(&mut art, fonts[0], fonts[1], layout);
+            }
+            dialog.draw(
+                &mut art,
+                fonts[2].or(fonts[1]),
+                dialog.choice_at(vp, cursor),
+                self.quit_pressed,
+            );
+        } else if self.page == Page::Main
             && let Some(layout) = &self.layouts.main
         {
             self.render_main(&mut art, fonts[0], fonts[1], layout);
@@ -805,7 +835,12 @@ impl PauseMenu {
         footer_font: Option<&UiFontResource>,
         layout: &layout::MainLayout,
     ) {
-        let mut selector = layout.selector(self.focused);
+        let row = if self.page == Page::Quit {
+            layout.buttons.iter().position(|(action, _)| *action == MainAction::Quit).unwrap_or(0)
+        } else {
+            self.focused
+        };
+        let mut selector = layout.selector(row);
         if let Some(motion) = &self.selector {
             selector[1] = motion.y();
         }
@@ -999,5 +1034,53 @@ impl FallbackLayout {
             372.0 * s,
             42.0 * s,
         ]
+    }
+}
+
+#[cfg(test)]
+mod quit_dialog_tests {
+    use super::*;
+    use crate::ui_message_box::MessageBox;
+    use xray_formats::xml_ui::XmlDocument;
+
+    #[test]
+    fn quit_dialog_uses_template_button_bounds_and_releases_on_the_same_button() {
+        let xml = XmlDocument::parse(r#"<w>
+            <message_box_quit_windows x="240" y="256" width="541" height="255">
+                <message_text x="49" y="28" width="461" height="150"><text>quit</text></message_text>
+                <button_yes x="167" y="212" width="101" height="28"><text>yes</text></button_yes>
+                <button_no x="272" y="212" width="101" height="28"><text>no</text></button_no>
+            </message_box_quit_windows>
+        </w>"#).unwrap();
+        let mut menu = PauseMenu::default();
+        menu.layouts.quit = MessageBox::read(
+            xml.navigate("message_box_quit_windows", 0).unwrap(),
+            |id, _| id.to_owned(),
+            None,
+            "Quit?",
+        );
+        assert!(menu.layouts.quit.is_some());
+        menu.show(Page::Quit);
+        let size = [1366, 768];
+        let button = |x| viewport(size).virtual_to_screen_rect([x, 475.0, 1.0, 1.0]);
+        let yes = button(440.0);
+        let no = button(550.0);
+        let mut input = EngineInput::default();
+        input.on_mouse_move(yes[0], yes[1]);
+        input.on_mouse_down(MouseButton::Left);
+        assert!(matches!(menu.handle_input(&input, size[0], size[1]), MenuOutcome::Stay));
+        input.begin_frame();
+        input.on_mouse_move(no[0], no[1]);
+        input.on_mouse_up(MouseButton::Left);
+        assert!(matches!(menu.handle_input(&input, size[0], size[1]), MenuOutcome::Stay));
+        assert!(menu.page == Page::Quit);
+
+        input.begin_frame();
+        input.on_mouse_move(yes[0], yes[1]);
+        input.on_mouse_down(MouseButton::Left);
+        menu.handle_input(&input, size[0], size[1]);
+        input.begin_frame();
+        input.on_mouse_up(MouseButton::Left);
+        assert!(matches!(menu.handle_input(&input, size[0], size[1]), MenuOutcome::Quit));
     }
 }

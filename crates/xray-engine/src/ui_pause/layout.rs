@@ -377,6 +377,7 @@ impl OptionsLayout {
 pub(super) struct MenuLayouts {
     pub main: Option<MainLayout>,
     pub options: Option<OptionsLayout>,
+    pub quit: Option<crate::ui_message_box::MessageBox>,
     loaded_for: Option<(u8, &'static str)>,
     localization: Option<LocalizationTable>,
     pub cursor: Option<CursorSequence>,
@@ -423,6 +424,16 @@ impl MenuLayouts {
         self.options = load_ui_xml_for_viewport_from_vfs(vfs, "ui_options.xml", &viewport)
             .ok()
             .and_then(|doc| OptionsLayout::read(&doc, table));
+        self.quit = load_ui_xml_for_viewport_from_vfs(vfs, "message_box.xml", &viewport)
+            .ok()
+            .and_then(|doc| {
+                crate::ui_message_box::MessageBox::read(
+                    doc.navigate("message_box_quit_windows", 0)?,
+                    |id, fallback| localized(table, Some(id), fallback),
+                    None,
+                    "Quit to Windows?",
+                )
+            });
         self.loaded_for = Some(mode);
         true
     }
