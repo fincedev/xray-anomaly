@@ -127,6 +127,41 @@ fn sample_hud_pose(
     BonePalette::from_model_transforms_with_bind(bind_poses, &pose).ok()
 }
 
+struct HudShowMotion {
+    motion: (OmfMotions, usize),
+    speed: f32,
+}
+
+impl HudShowMotion {
+    fn load(vfs: &VirtualFileSystem, asset: &CachedHudOgfAsset, clip: &str, alias_speed: f32) -> Option<Self> {
+        let (mut motions, index) = load_hud_motion(vfs, asset, &asset.vpath, clip)?;
+        let clip = motions.clips.swap_remove(index);
+        let speed = motions.defs.iter().find(|definition| definition.name == clip.name)
+            .map_or(1.0, |definition| definition.speed) * alias_speed;
+        if !speed.is_finite() || speed <= 0.0 {
+            return None;
+        }
+        motions.clips = vec![clip];
+        Some(Self { motion: (motions, 0), speed })
+    }
+
+    fn duration(&self) -> f32 {
+        self.motion.0.clips[0].duration_seconds() / self.speed
+    }
+
+    fn pose(&self, asset: &CachedHudOgfAsset, time: f32, item: bool) -> Option<(&str, BonePalette)> {
+        let clip = &self.motion.0.clips[0];
+        let time = (time * self.speed).clamp(0.0, clip.duration_seconds());
+        Some((&clip.name, sample_hud_pose(asset, &self.motion, time, item)?))
+    }
+}
+
+struct BackpackWeaponDraw {
+    right: HudShowMotion,
+    left: Option<HudShowMotion>,
+    item: Option<HudShowMotion>,
+}
+
 /// Resolve X-Ray sound aliases and discard the optional volume/delay CSV fields.
 /// Layered snd_shoot definitions expose the muzzle report as snd_1_layer.
 fn configured_sound(config: &OwnedLtxDocument, section: &str, key: &str) -> Option<String> {
@@ -479,6 +514,7 @@ pub struct HudWeaponController {
     idle_poses: BTreeMap<(String, String, bool), Option<BonePalette>>,
     backpack: Option<BackpackSequence>,
     backpack_motions: BTreeMap<(String, String), Option<(OmfMotions, usize)>>,
+    backpack_weapon_draw: Option<BackpackWeaponDraw>,
     ogf_cache: BTreeMap<String, Option<CachedHudOgfAsset>>,
     active_sparks: Vec<SparkParticle>,
 
@@ -516,6 +552,7 @@ impl Default for HudWeaponController {
             idle_poses: BTreeMap::new(),
             backpack: None,
             backpack_motions: BTreeMap::new(),
+            backpack_weapon_draw: None,
             applied_sound_specs: Default::default(),
             ogf_cache: BTreeMap::new(),
             active_sparks: Vec::new(),
@@ -881,7 +918,7 @@ impl HudWeaponController {
                 let frac = (1.0 - self.state_timer_sec / dur).clamp(0.0, 1.0);
                 frac * 0.38
             }
-            WeaponState::Unholstering => {
+            WeaponState::Unholstering if self.backpack_weapon_draw.is_none() => {
                 let dur = spec.unholster_duration_sec.max(0.05);
                 let frac = (self.state_timer_sec / dur).clamp(0.0, 1.0);
                 frac * 0.38
@@ -990,9 +1027,11 @@ impl HudWeaponController {
         &mut self,
         vfs: &VirtualFileSystem,
         community_index: i32,
+        was_crouched: bool,
         audio: &mut AudioManager,
     ) -> bool {
-        let Some(sequence) = BackpackSequence::load(vfs, community_index) else { return false };
+        let Some(sequence) = BackpackSequence::load(vfs, community_index, was_crouched, self.active_slot)
+            else { return false };
         if let Some(sound) = &sequence.opening.sound {
             audio.play_ui_click(sound);
         }
@@ -1019,13 +1058,54 @@ impl HudWeaponController {
         self.backpack.as_ref()?.camera_offset()
     }
 
-    pub(crate) fn advance_backpack(&mut self, dt: f32) -> bool {
+    pub(crate) fn backpack_crouch(&self) -> Option<bool> {
+        let sequence = self.backpack.as_ref()?;
+        Some(sequence.phase != BackpackPhase::Closing || sequence.was_crouched)
+    }
+
+    pub(crate) fn advance_backpack(&mut self, dt: f32, vfs: Option<&VirtualFileSystem>, audio: &mut AudioManager) -> bool {
         let Some(sequence) = &mut self.backpack else { return false };
         let opened = sequence.advance(dt);
         if sequence.ready_to_restore() {
+            self.active_slot = sequence.active_slot;
             self.backpack = None;
+            if self.visible {
+                if let Some(vfs) = vfs {
+                    self.ensure_active_ogfs_loaded(vfs);
+                }
+                self.backpack_weapon_draw = vfs.and_then(|vfs| self.load_backpack_weapon_draw(vfs));
+                self.state = WeaponState::Unholstering;
+                self.state_timer_sec = self.backpack_weapon_draw.as_ref().map_or_else(
+                    || self.active_weapon().unholster_duration_sec,
+                    |draw| draw.right.duration(),
+                );
+                if let Some(sound) = self.sound_config.as_ref().and_then(|config| {
+                    configured_sound(config, &self.active_weapon().section, "snd_draw")
+                }) {
+                    audio.play_ui_click(&sound);
+                }
+            }
         }
         opened
+    }
+
+    fn load_backpack_weapon_draw(&self, vfs: &VirtualFileSystem) -> Option<BackpackWeaponDraw> {
+        let (config, section) = self.weapon_hud_config()?;
+        let show = (self.active_weapon().ammo_in_clip == 0)
+            .then(|| config.read_str(section, "anm_show_empty")).flatten()
+            .or_else(|| config.read_str(section, "anm_show"))?;
+        let mut fields = show.split(',').map(str::trim);
+        let hands_clip = fields.next()?;
+        let item_clip = fields.next().filter(|clip| !clip.is_empty()).unwrap_or(hands_clip);
+        let speed = fields.next().and_then(|value| value.parse().ok()).unwrap_or(1.0);
+        let load = |path: &str, clip: &str| HudShowMotion::load(vfs, self.cached_ogf(path)?, clip, speed);
+        let [right, left] = self.active_hands_ogfs();
+        let right_motion = load(&right, hands_clip)?;
+        (right_motion.duration() > 0.0).then(|| BackpackWeaponDraw {
+            right: right_motion,
+            left: (right != left).then(|| load(&left, hands_clip)).flatten(),
+            item: load(&self.active_weapon_ogf(), item_clip),
+        })
     }
 
     fn collect_backpack_parts(
@@ -1163,16 +1243,30 @@ impl HudWeaponController {
         let root_transform = self.compute_hud_root_transform(camera);
         let weapon_key = self.active_weapon_ogf();
         let [right, left] = self.active_hands_ogfs();
-        let right_pose = self.idle_pose(&right, false);
-        let left_pose = self.idle_pose(&left, false);
+        let draw = self.backpack_weapon_draw.as_ref();
+        let time = draw.map_or(0.0, |draw| draw.right.duration() - self.state_timer_sec);
+        let right_show = draw.and_then(|draw| draw.right.pose(self.cached_ogf(&right)?, time, false));
+        let left_show = draw.and_then(|draw| draw.left.as_ref()?.pose(self.cached_ogf(&left)?, time, false));
+        let item_show = draw.and_then(|draw| draw.item.as_ref()?.pose(self.cached_ogf(&weapon_key)?, time, true));
+        let right_pose = right_show.as_ref().map(|(clip, pose)| (*clip, pose))
+            .or_else(|| self.idle_pose(&right, false));
+        let left_pose = if right == left { right_pose } else {
+            left_show.as_ref().map(|(clip, pose)| (*clip, pose)).or_else(|| self.idle_pose(&left, false))
+        };
         let (hands_transform, weapon_transform) = right_pose
             .and_then(|(_, pose)| self.configured_attachment_transforms(camera, &right, pose))
             .unwrap_or((root_transform, root_transform));
 
         let mut parts = Vec::new();
-        let weapon_pose = self.idle_pose(&weapon_key, true);
+        let weapon_pose = item_show.as_ref().map(|(clip, pose)| (*clip, pose))
+            .or_else(|| self.idle_pose(&weapon_key, true));
         self.append_ogf_parts(&weapon_key, weapon_transform, None, weapon_pose, &mut parts);
         self.append_hands([&right, &left], hands_transform, [right_pose, left_pose], &mut parts);
+        if draw.is_some() {
+            for part in &mut parts {
+                part.transient = true;
+            }
+        }
 
         if parts.is_empty() {
             build_fallback_viewmodel_parts(self.active_slot, root_transform, &mut parts);
@@ -1332,6 +1426,7 @@ impl HudWeaponController {
             }
             WeaponState::Unholstering => {
                 if self.state_timer_sec <= 0.0 {
+                    self.backpack_weapon_draw = None;
                     self.state = if input.is_action_down(Action::SecondaryFire) {
                         WeaponState::Aiming
                     } else {

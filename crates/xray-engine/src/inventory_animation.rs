@@ -28,10 +28,17 @@ pub(crate) struct BackpackSequence {
     pub closing: BackpackCue,
     pub phase: BackpackPhase,
     pub elapsed: f32,
+    pub was_crouched: bool,
+    pub active_slot: u8,
 }
 
 impl BackpackSequence {
-    pub fn load(vfs: &VirtualFileSystem, community_index: i32) -> Option<Self> {
+    pub fn load(
+        vfs: &VirtualFileSystem,
+        community_index: i32,
+        was_crouched: bool,
+        active_slot: u8,
+    ) -> Option<Self> {
         let effects =
             load_ltx_tree_from_vfs(vfs, "configs/items/items/ea_addon_backpack.ltx", &[]).ok()?;
         let config =
@@ -78,6 +85,8 @@ impl BackpackSequence {
             closing,
             phase: BackpackPhase::Opening,
             elapsed: 0.0,
+            was_crouched,
+            active_slot,
         })
     }
 

@@ -69,6 +69,14 @@ fn escape_pauses_the_level_and_options_apply_only_when_accepted() {
     let escape = EngineInput::VK_ESCAPE;
     let select = EngineInput::VK_SPACE;
     let next = EngineInput::VK_TAB;
+    let open_extras = |runtime: &mut EngineRuntime| {
+        key(runtime, next);
+        key(runtime, select); // Settings
+        key(runtime, next);
+        key(runtime, next);
+        key(runtime, select); // Extras
+        key(runtime, next); // Backpack animations
+    };
 
     runtime.inventory.set_open(true, None);
     key(&mut runtime, escape);
@@ -79,16 +87,14 @@ fn escape_pauses_the_level_and_options_apply_only_when_accepted() {
     let position = runtime.camera.position;
     key(&mut runtime, escape);
     assert!(!runtime.input.is_cursor_locked());
-    key(&mut runtime, next);
-    key(&mut runtime, select); // Options
+    open_extras(&mut runtime);
     key(&mut runtime, select); // Change backpack animations
     key(&mut runtime, escape); // Confirm discard
     key(&mut runtime, next);
     key(&mut runtime, select); // Discard
     assert!(!path.exists());
 
-    key(&mut runtime, next);
-    key(&mut runtime, select); // Options
+    open_extras(&mut runtime);
     key(&mut runtime, select); // Change backpack animations
     key(&mut runtime, next);
     key(&mut runtime, select); // Change item picker
@@ -146,6 +152,7 @@ fn backpack_sequence_delays_inventory_and_blocks_other_actions_until_recovered()
 
     press(&mut runtime, EngineInput::VK_TAB);
     assert!(!runtime.inventory.open);
+    assert!(runtime.physics.crouching);
     press(&mut runtime, EngineInput::VK_KEY_P);
     assert!(!runtime.pda.open);
     press(&mut runtime, EngineInput::VK_ESCAPE);
@@ -163,9 +170,11 @@ fn backpack_sequence_delays_inventory_and_blocks_other_actions_until_recovered()
     }
     assert!(runtime.inventory.open);
     assert!(!runtime.input.is_cursor_locked());
+    assert!(runtime.physics.crouching);
 
     press(&mut runtime, EngineInput::VK_TAB);
     assert!(!runtime.inventory.open);
+    assert!(!runtime.physics.crouching);
     press(&mut runtime, EngineInput::VK_TAB);
     assert!(!runtime.inventory.open);
     for _ in 0..11 {
@@ -173,8 +182,22 @@ fn backpack_sequence_delays_inventory_and_blocks_other_actions_until_recovered()
     }
     press(&mut runtime, EngineInput::VK_KEY_P);
     assert!(!runtime.pda.open);
+    assert_eq!(runtime.hud_weapon.state, xray_engine::WeaponState::Unholstering);
     press(&mut runtime, EngineInput::VK_KEY_P);
     assert!(runtime.pda.open);
+
+    press(&mut runtime, EngineInput::VK_KEY_P);
+    runtime.window.push_synthetic_event(WindowEvent::KeyDown { vk: EngineInput::VK_CONTROL });
+    step(&mut runtime);
+    press(&mut runtime, EngineInput::VK_TAB);
+    runtime.window.push_synthetic_event(WindowEvent::KeyUp { vk: EngineInput::VK_CONTROL });
+    for _ in 0..16 {
+        step(&mut runtime);
+    }
+    assert!(runtime.inventory.open);
+    press(&mut runtime, EngineInput::VK_TAB);
+    assert!(!runtime.inventory.open);
+    assert!(runtime.physics.crouching, "closing must restore the pre-opening stance");
 }
 
 fn make_solid_4x4_rgba_dds() -> Vec<u8> {

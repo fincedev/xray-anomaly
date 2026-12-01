@@ -916,7 +916,9 @@ impl EngineRuntime {
 
         // Ignore modal and gameplay bindings until the backpack transition is complete.
         let inventory_was_transitioning = self.hud_weapon.backpack_blocks_input();
-        if self.hud_weapon.advance_backpack(self.timer.raw_delta_time()) {
+        if self.hud_weapon.advance_backpack(
+            self.timer.raw_delta_time(), self.vfs.as_deref(), &mut self.audio,
+        ) {
             self.inventory.set_open(true, None);
         }
         let travel_prompt_open = self.level_transition.active_prompt.is_some();
@@ -941,7 +943,12 @@ impl EngineRuntime {
                 let animated = self.backpack_animations && self.hud_weapon.close_backpack(&mut self.audio);
                 self.inventory.set_open(false, (!animated).then_some(&mut self.audio));
             } else if !self.backpack_animations || !self.vfs.as_deref().is_some_and(|vfs| {
-                self.hud_weapon.start_backpack(vfs, self.inventory.actor_stats.community_index, &mut self.audio)
+                self.hud_weapon.start_backpack(
+                    vfs,
+                    self.inventory.actor_stats.community_index,
+                    self.physics.crouching || self.input.is_action_down(Action::Crouch),
+                    &mut self.audio,
+                )
             }) {
                 self.inventory.set_open(true, Some(&mut self.audio));
             }
@@ -986,7 +993,8 @@ impl EngineRuntime {
         } else {
             self.input.movement_intent()
         };
-        let crouch_held = !modal_open && self.input.is_action_down(Action::Crouch);
+        let crouch_held = self.hud_weapon.backpack_crouch()
+            .unwrap_or((!modal_open || inventory_was_transitioning) && self.input.is_action_down(Action::Crouch));
         let moving_intent = intent[0].abs() > 0.01 || intent[1].abs() > 0.01;
         let sprinting = !modal_open
             && self.input.is_action_down(Action::Sprint)
