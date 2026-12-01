@@ -136,16 +136,28 @@ impl EngineRuntime {
         config: EngineConfig,
         init_renderer: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let window = EngineWindow::new(&config.window)?;
+        Self::new_with_preferences(config, init_renderer, None)
+    }
+
+    /// Create the window in the saved screen mode before displaying it.
+    pub fn new_with_preferences(
+        config: EngineConfig,
+        init_renderer: bool,
+        preferences: Option<&std::path::Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let borderless = preferences
+            .and_then(|path| MenuSettings::load(path, MenuSettings::default()).ok())
+            .is_some_and(|settings| settings.borderless);
+        let window = EngineWindow::new_with_screen_mode(&config.window, borderless)?;
         let timer = EngineTimer::new();
         let input = EngineInput::new();
-        let camera = FirstPersonCamera::new(config.window.width, config.window.height);
+        let camera = FirstPersonCamera::new(window.width(), window.height());
         let mut physics = StalkerController::default();
         physics.sync_from_eye(camera.position);
 
         let (renderer, render_bridge) = if init_renderer {
             let mut r = Dx12Renderer::new(1)?;
-            r.attach_window(window.hwnd(), config.window.width, config.window.height)?;
+            r.attach_window(window.hwnd(), window.width(), window.height())?;
             let rb = RenderBridge::new(&mut r, RenderBridgeConfig::default())?;
             (Some(r), Some(rb))
         } else {
@@ -187,6 +199,12 @@ impl EngineRuntime {
 
     /// Attach a shared [`VirtualFileSystem`] for on-demand dynamic model/texture/audio streaming.
     pub fn attach_vfs(&mut self, vfs: Arc<VirtualFileSystem>) {
+        self.attach_title_vfs(Arc::clone(&vfs));
+        self.load_gameplay_assets(&vfs);
+    }
+
+    /// Attach the assets and preferences needed before showing the title menu.
+    pub fn attach_title_vfs(&mut self, vfs: Arc<VirtualFileSystem>) {
         if let Ok(profile) = vfs.read_to_string_lossy("user.ltx") {
             if let Some(bridge) = &mut self.render_bridge {
                 bridge.load_render_profile(&profile);
@@ -218,19 +236,24 @@ impl EngineRuntime {
         if let Some(bridge) = &mut self.render_bridge {
             bridge.reset_pause_fonts();
         }
-        self.inventory.load_ui_layouts(&vfs);
-        let mut grid_index = ItemGridIndex::load_from_vfs(&vfs);
+        self.inventory.load_item_picker_default(&vfs);
+        self.item_grid_index = None;
+        self.audio.attach_vfs(Arc::clone(&vfs));
+        self.pda.invalidate_map_cache();
+        self.level_transition.invalidate_vfs_cache();
+        self.vfs = Some(vfs);
+    }
+
+    fn load_gameplay_assets(&mut self, vfs: &VirtualFileSystem) {
+        self.inventory.load_ui_layouts(vfs);
+        let mut grid_index = ItemGridIndex::load_from_vfs(vfs);
         self.inventory.resolve_inventory_icons(&mut grid_index);
         let grid_index = Arc::new(grid_index);
         self.inventory.set_grid_index(Arc::clone(&grid_index));
         self.inventory.fit_bag_to_viewport(self.window.width(), self.window.height());
         self.item_grid_index = Some(grid_index);
-        self.audio.attach_vfs(Arc::clone(&vfs));
-        self.pda.invalidate_map_cache();
-        self.pda.ensure_world_maps_loaded(&vfs);
-        self.level_transition.invalidate_vfs_cache();
-        self.level_transition.ensure_game_levels_loaded(&vfs);
-        self.vfs = Some(vfs);
+        self.pda.ensure_world_maps_loaded(vfs);
+        self.level_transition.ensure_game_levels_loaded(vfs);
     }
 
     /// Load rewrite-owned preferences after establishing the installed Anomaly defaults.
@@ -244,7 +267,6 @@ impl EngineRuntime {
             hud_fov: self.hud_weapon.base_hud_fov_factor,
             visibility_scale: self.visibility_scale,
             vsync: self.config.vsync,
-            borderless: self.window.is_borderless(),
             ..Default::default()
         };
         let settings = self.pause_menu.configure(defaults, Some(path));
@@ -513,6 +535,11 @@ impl EngineRuntime {
         mut alife: AlifeManager,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut world = WorldLoader::load_from_vfs(vfs, level_config)?;
+        if self.item_grid_index.is_none()
+            && let Some(mounted_vfs) = self.vfs.clone()
+        {
+            self.load_gameplay_assets(&mounted_vfs);
+        }
         if self.renderer.is_some() && level_config.resolve_visual_meshes {
             world.drop_source_geometry();
         }

@@ -91,6 +91,13 @@ pub struct EngineWindow {
 impl EngineWindow {
     /// Create and display a native Win32 engine window
     pub fn new(config: &WindowConfig) -> Result<Self, windows::core::Error> {
+        Self::new_with_screen_mode(config, false)
+    }
+
+    pub(crate) fn new_with_screen_mode(
+        config: &WindowConfig,
+        borderless: bool,
+    ) -> Result<Self, windows::core::Error> {
         let instance = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("XRayMonolithEngineClass");
 
@@ -169,7 +176,20 @@ impl EngineWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
         }
 
+        let mut window = Self {
+            hwnd,
+            width: config.width,
+            height: config.height,
+            windowed: None,
+            state,
+        };
         if config.visible {
+            if borderless {
+                window.toggle_fullscreen()?;
+                if let Some((_, placement)) = &mut window.windowed {
+                    placement.showCmd = SW_SHOW.0 as u32;
+                }
+            }
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
@@ -179,13 +199,7 @@ impl EngineWindow {
             }
         }
 
-        Ok(Self {
-            hwnd,
-            width: config.width,
-            height: config.height,
-            windowed: None,
-            state,
-        })
+        Ok(window)
     }
 
     #[inline]

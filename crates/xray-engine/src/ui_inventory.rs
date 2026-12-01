@@ -1377,6 +1377,11 @@ impl InventoryManager {
         self.open || self.dialogue.is_some()
     }
 
+    pub(crate) fn load_item_picker_default(&mut self, vfs: &VirtualFileSystem) {
+        self.stack_all_sections = vfs.read_to_string_lossy("scripts/ui_inventory.script")
+            .is_ok_and(|script| inventory_picker_enabled(&script));
+    }
+
     pub(crate) fn load_ui_layouts(&mut self, vfs: &VirtualFileSystem) {
         self.ui_layouts = [
             UiViewport::new(1024.0, 768.0),
@@ -1386,8 +1391,6 @@ impl InventoryManager {
                 .ok().map(Arc::new)
         });
         self.item_settings = load_system_ltx_from_vfs(vfs).ok().map(Arc::new);
-        self.stack_all_sections = vfs.read_to_string_lossy("scripts/ui_inventory.script")
-            .is_ok_and(|script| inventory_picker_enabled(&script));
         // CInventoryOwner::spawn_supplies gives the actor a default bolt. Its base slot
         // is supplied by the mounted item definition and real saved occupants take precedence.
         self.default_equipment = self.configured_base_slot("bolt")

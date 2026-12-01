@@ -6,6 +6,8 @@
 //! - Streams world geometry, collision (`level.cform`), weather, details, and ALife `.scop` saves
 //! - Executes the fixed-timestep physics + ALife + DX12 7-stage render graph loop
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::env;
 use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -354,10 +356,18 @@ fn run_engine(args: LaunchArgs) -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let mut runtime = EngineRuntime::new(config, !args.headless)?;
-    runtime.attach_vfs(Arc::clone(&vfs));
-    if let Some(app_data) = env::var_os("LOCALAPPDATA") {
-        runtime.load_extras_preferences(PathBuf::from(app_data).join("X-Ray Anomaly").join("extras.ltx"));
+    let preferences = env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join("X-Ray Anomaly").join("extras.ltx"));
+    let mut runtime = EngineRuntime::new_with_preferences(config, !args.headless, preferences.as_deref())?;
+    if !args.headless && args.level.is_none() && args.save.is_none()
+        && args.connect.is_none() && args.host_port.is_none()
+    {
+        runtime.attach_title_vfs(Arc::clone(&vfs));
+    } else {
+        runtime.attach_vfs(Arc::clone(&vfs));
+    }
+    if let Some(path) = preferences {
+        runtime.load_extras_preferences(path);
     }
     eprintln!("[engine] Runtime initialized (headless: {})", args.headless);
 
