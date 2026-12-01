@@ -1713,7 +1713,10 @@ impl RenderBridge {
                         pda_mgr.render_ui(renderer, vfs, width, height, level_name, font_ref);
                 }
                 if let Some(lt) = level_transition {
-                    stats.ui_elements_drawn += lt.render_ui(renderer, vfs, width, height, font_ref);
+                    let font = self.inventory_fonts.get("letterica18").or(font_ref);
+                    stats.ui_elements_drawn += lt.render_ui_with_atlas(
+                        renderer, vfs, width, height, font, self.inventory_atlas.as_ref(),
+                    );
                 }
             } else {
                 let fw = width as f32;

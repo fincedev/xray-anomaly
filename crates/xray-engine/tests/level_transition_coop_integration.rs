@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xray_engine::game_loop::{EngineConfig, EngineRuntime, NetworkSession};
-use xray_engine::input::EngineInput;
+use xray_engine::input::{EngineInput, MouseButton};
 use xray_engine::level_transition::TransitionState;
 use xray_engine::ui_inventory::EquipmentSlot;
 use xray_engine::window::{WindowConfig, WindowEvent};
@@ -34,6 +34,7 @@ use xray_formats::spawns::{
     INVALID_SPAWN_STORY_ID, INVALID_STORY_ID, SPAWN_VERSION,
 };
 use xray_net::{ClientSession, ClientState, HostSession};
+use xray_formats::xml_ui::UiViewport;
 use xray_vfs::VirtualFileSystem;
 
 struct TempDirGuard(PathBuf);
@@ -633,11 +634,18 @@ fn test_coop_level_transition_loading_screen_and_state_sync() {
             .ui_elements_drawn;
         assert!(prompt_quads >= 10, "expected TravelPrompt panel & buttons");
 
-        // Confirm with `[E]` -> observe full-screen `UiCanvas` splash + 4-stage pips + progress bar across loading frames
+        // Click Yes in the single-player message box, then observe the loading screen.
+        let vp = UiViewport::new(640.0, 480.0);
+        let [x, y, _, _] = vp.virtual_to_screen_rect([445.5, 482.0, 1.0, 1.0]);
         gpu_rt
             .window
-            .push_synthetic_event(WindowEvent::KeyDown { vk: EngineInput::VK_KEY_E });
+            .push_synthetic_event(WindowEvent::MouseMove { x, y });
+        gpu_rt.window.push_synthetic_event(WindowEvent::MouseDown { button: MouseButton::Left });
         gpu_rt.step_frame().unwrap();
+        assert_eq!(gpu_rt.level_transition.state, TransitionState::Idle);
+        gpu_rt.window.push_synthetic_event(WindowEvent::MouseUp { button: MouseButton::Left });
+        gpu_rt.step_frame().unwrap();
+        assert!(gpu_rt.level_transition.is_loading());
         let loading_quads = gpu_rt
             .render_bridge
             .as_ref()

@@ -14,7 +14,7 @@ use xray_vfs::{VfsSource, VirtualFileSystem};
 use crate::input::{Action, EngineInput, MouseButton};
 use crate::ui_inventory::UiFontResource;
 
-mod layout;
+pub(crate) mod layout;
 mod settings;
 use layout::{MainAction, MenuArt, MenuLayouts, Rect, contains, draw_text_in};
 use settings::{Control, SettingsTab};

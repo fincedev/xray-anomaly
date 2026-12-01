@@ -357,7 +357,18 @@ impl EngineRuntime {
     }
 
     /// Attach a streamed level world bundle.
-    pub fn attach_world(&mut self, mut world: LoadedWorld) {
+    pub fn attach_world(&mut self, world: LoadedWorld) {
+        let lvl = canonical_level_name(&world.level_dir);
+        self.set_world(world);
+        self.level_transition.discover_changers_with_vfs(
+            &lvl,
+            self.world.as_ref(),
+            self.alife.as_ref(),
+            self.vfs.as_deref(),
+        );
+    }
+
+    fn set_world(&mut self, mut world: LoadedWorld) {
         if let Some(alife) = &self.alife {
             world.weather.apply_scop_weather(&alife.weather_snapshot);
         }
@@ -366,13 +377,46 @@ impl EngineRuntime {
         }
         self.audio
             .set_occlusion_mesh(world.sound_occlusion.clone().map(Arc::new));
-        let lvl = canonical_level_name(&world.level_dir);
         self.world = Some(world);
-        self.level_transition.discover_from_world_and_alife(
-            &lvl,
-            self.world.as_ref(),
-            self.alife.as_ref(),
-        );
+    }
+
+    fn apply_travel_rejection(&mut self) {
+        if let Some((feet, angles)) = self.level_transition.take_reject_position() {
+            self.physics.feet_position = feet;
+            self.physics.velocity = [0.0; 3];
+            self.camera.position = self.physics.eye_position();
+            if let Some([pitch, yaw]) = angles {
+                self.camera.pitch = pitch;
+                self.camera.yaw = yaw;
+            }
+            if let Some(alife) = self.alife.as_mut() {
+                alife.set_host_camera_transform(self.camera.position, self.camera.yaw, self.camera.pitch, [0.0; 3]);
+            }
+        }
+    }
+
+    fn render_world_frame(&mut self, dt: f32) -> Result<(), Box<dyn std::error::Error>> {
+        if let (Some(r), Some(rb)) = (&mut self.renderer, &mut self.render_bridge) {
+            let animated_camera = self.hud_weapon.backpack_camera_offset()
+                .map(|offset| self.camera.with_render_offset(&offset));
+            r.begin_frame()?;
+            rb.render_frame_with_transition(
+                r,
+                animated_camera.as_ref().unwrap_or(&self.camera),
+                self.world.as_ref(),
+                self.alife.as_ref(),
+                self.vfs.as_deref(),
+                &self.hud,
+                Some(&mut self.hud_weapon),
+                Some(&self.inventory),
+                Some(&mut self.pda),
+                Some(&self.level_transition),
+                dt,
+                self.elapsed_sec,
+            )?;
+            r.end_frame(self.config.vsync)?;
+        }
+        Ok(())
     }
 
     /// Attach an ALife simulation manager and synchronize camera, physics, inventory & weather initial state.
@@ -457,12 +501,14 @@ impl EngineRuntime {
             world.weather.apply_scop_weather(&alife.weather_snapshot);
             world.weather.time_factor = alife.time_factor;
         }
-        let lvl = canonical_level_name(&alife.level_name);
+        let lvl = self.world.as_ref().map_or(alife.level_name.as_str(), |world| &world.level_dir);
+        let lvl = canonical_level_name(lvl);
         self.alife = Some(alife);
-        self.level_transition.discover_from_world_and_alife(
+        self.level_transition.discover_changers_with_vfs(
             &lvl,
             self.world.as_ref(),
             self.alife.as_ref(),
+            self.vfs.as_deref(),
         );
     }
 
@@ -569,7 +615,7 @@ impl EngineRuntime {
                 eprintln!("[engine] Restored weather cycle from companion save: {}", alife.weather_snapshot.current_weather);
             }
         }
-        self.attach_world(world);
+        self.set_world(world);
         self.attach_alife(alife);
 
         if let Some(scoc) = companion {
@@ -603,7 +649,8 @@ impl EngineRuntime {
             return Ok(false);
         }
 
-        if self.config.window.visible && self.input.is_key_just_pressed(EngineInput::VK_F11)
+        if self.config.window.visible && self.level_transition.active_prompt.is_none()
+            && self.input.is_key_just_pressed(EngineInput::VK_F11)
         {
             match self.window.toggle_fullscreen() {
                 Ok(()) => {
@@ -706,9 +753,30 @@ impl EngineRuntime {
             return Ok(true);
         }
 
+        if self.network.is_none() && self.level_transition.active_prompt.is_some() {
+            self.input.set_cursor_locked(false);
+            self.window.set_menu_cursor(true, false);
+            self.level_transition.prepare_travel_dialog(
+                self.vfs.as_deref(), [width, height], self.inventory.ui_language(),
+            );
+            self.level_transition.handle_input(&self.input, width, height, 0, false, Some(&mut self.audio));
+            self.apply_travel_rejection();
+            self.timer.skip_frame();
+            if self.level_transition.active_prompt.is_none() {
+                self.audio.set_gameplay_paused(false);
+                self.window.set_menu_cursor(false, false);
+                self.input.set_cursor_locked(!self.level_transition.is_loading());
+            }
+            if render_active {
+                self.render_world_frame(0.0)?;
+            }
+            return Ok(true);
+        }
+
         // 3. Update timer
         let dt = self.timer.tick();
         self.elapsed_sec += dt;
+        self.level_transition.advance_invitation_clock(self.timer.raw_delta_time());
 
         // If a multi-stage level transition is active, pump network sync + advance loader + render loading screen
         if self.level_transition.is_loading() {
@@ -790,7 +858,8 @@ impl EngineRuntime {
         if self.hud_weapon.advance_backpack(self.timer.raw_delta_time()) {
             self.inventory.set_open(true, None);
         }
-        if !menu_open && !inventory_was_transitioning && self.input.is_action_just_pressed(Action::Menu) {
+        let travel_prompt_open = self.level_transition.active_prompt.is_some();
+        if !menu_open && !travel_prompt_open && !inventory_was_transitioning && self.input.is_action_just_pressed(Action::Menu) {
             if self.inventory.dialogue.is_some() {
                 self.inventory.dialogue = None;
                 self.audio.play_ui_close();
@@ -799,10 +868,8 @@ impl EngineRuntime {
                 self.inventory.set_open(false, (!animated).then_some(&mut self.audio));
             } else if self.pda.open {
                 self.pda.set_open(false, Some(&mut self.audio));
-            } else if self.level_transition.active_prompt.is_some() {
-                self.level_transition.cancel_prompt(Some(&mut self.audio));
             }
-        } else if !menu_open && !inventory_was_transitioning && self.input.is_action_just_pressed(Action::Inventory) {
+        } else if !menu_open && !travel_prompt_open && !inventory_was_transitioning && self.input.is_action_just_pressed(Action::Inventory) {
             if self.inventory.dialogue.is_some() {
                 self.inventory.dialogue = None;
             }
@@ -817,7 +884,7 @@ impl EngineRuntime {
             }) {
                 self.inventory.set_open(true, Some(&mut self.audio));
             }
-        } else if !menu_open && !inventory_was_transitioning && self.input.is_action_just_pressed(Action::Pda) {
+        } else if !menu_open && !travel_prompt_open && !inventory_was_transitioning && self.input.is_action_just_pressed(Action::Pda) {
             if !self.pda.open && (self.inventory.open || self.inventory.dialogue.is_some()) {
                 if self.backpack_animations && self.inventory.open && self.hud_weapon.close_backpack(&mut self.audio) {
                     self.inventory.set_open(false, None);
@@ -1009,12 +1076,23 @@ impl EngineRuntime {
                 self.physics.feet_position[2],
             ];
             let prompt_was_open = self.level_transition.active_prompt.is_some();
-            if let Some(notice) =
+            if self.inventory.actor_stats.health > 0.0
+                && let Some(notice) =
                 self.level_transition
                     .scan_player_triggers(actor_center, local_slot, networked)
                 && let Some(session) = self.network.as_mut()
             {
                 let _ = session.send_level_change_notice(&notice);
+            }
+            if self.level_transition.active_prompt.is_some() {
+                self.level_transition.prepare_travel_dialog(
+                    self.vfs.as_deref(), [vw, vh], self.inventory.ui_language(),
+                );
+                self.input.set_cursor_locked(false);
+                self.window.set_menu_cursor(true, false);
+                if self.network.is_none() {
+                    self.audio.set_gameplay_paused(true);
+                }
             }
             if prompt_was_open
                 && let Some(notice) = self.level_transition.handle_input(
@@ -1029,6 +1107,7 @@ impl EngineRuntime {
             {
                 let _ = session.send_level_change_notice(&notice);
             }
+            self.apply_travel_rejection();
         }
 
         // Proximity `'E'` (`Action::Use`) NPC/Trader dialogue & ground item pickup, plus modal UI input
@@ -1198,25 +1277,8 @@ impl EngineRuntime {
         // 6. Direct3D 12 7-stage render graph presentation + first-person HUD weapon + UI Canvas pass
         if render_active && menu_open {
             self.render_pause_menu()?;
-        } else if render_active && let (Some(r), Some(rb)) = (&mut self.renderer, &mut self.render_bridge) {
-            let animated_camera = self.hud_weapon.backpack_camera_offset()
-                .map(|offset| self.camera.with_render_offset(&offset));
-            r.begin_frame()?;
-            rb.render_frame_with_transition(
-                r,
-                animated_camera.as_ref().unwrap_or(&self.camera),
-                self.world.as_ref(),
-                self.alife.as_ref(),
-                self.vfs.as_deref(),
-                &self.hud,
-                Some(&mut self.hud_weapon),
-                Some(&self.inventory),
-                Some(&mut self.pda),
-                Some(&self.level_transition),
-                dt,
-                self.elapsed_sec,
-            )?;
-            r.end_frame(self.config.vsync)?;
+        } else if render_active {
+            self.render_world_frame(dt)?;
         }
 
         Ok(true)

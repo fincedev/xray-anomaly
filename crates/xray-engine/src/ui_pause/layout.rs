@@ -224,7 +224,7 @@ fn background(xml: &XmlDocument) -> Vec<TextureWidget> {
         .collect()
 }
 
-pub(super) struct MenuArt<'a> {
+pub(crate) struct MenuArt<'a> {
     pub renderer: &'a mut Dx12Renderer,
     pub vfs: Option<&'a VirtualFileSystem>,
     pub atlas: Option<&'a UiTextureAtlasMap>,
@@ -487,7 +487,7 @@ fn localized(table: Option<&LocalizationTable>, id: Option<&str>, fallback: &str
         .to_owned()
 }
 
-fn node_rect(node: &XmlNode, origin: [f32; 2]) -> Rect {
+pub(crate) fn node_rect(node: &XmlNode, origin: [f32; 2]) -> Rect {
     [
         origin[0] + node.attr_f32("x", 0.0),
         origin[1] + node.attr_f32("y", 0.0),
@@ -496,7 +496,7 @@ fn node_rect(node: &XmlNode, origin: [f32; 2]) -> Rect {
     ]
 }
 
-fn valid_rect(rect: Rect) -> bool {
+pub(crate) fn valid_rect(rect: Rect) -> bool {
     rect.into_iter().all(f32::is_finite) && rect[2] > 0.0 && rect[3] > 0.0
 }
 
@@ -504,7 +504,7 @@ pub(super) fn contains([x, y, w, h]: Rect, (mx, my): (f32, f32)) -> bool {
     (x..x + w).contains(&mx) && (y..y + h).contains(&my)
 }
 
-pub(super) fn draw_text_in(
+pub(crate) fn draw_text_in(
     renderer: &mut Dx12Renderer,
     font: &UiFontResource,
     text: &str,

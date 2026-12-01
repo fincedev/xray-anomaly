@@ -9,7 +9,7 @@
 //! - `UiCanvas` loading splash screen, level title / Zone lore text, and multi-stage progress meter
 //! - Synchronous multiplayer level travel via [`xray_net::LevelChangeNotice`] handshake
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::alife_manager::{AlifeManager, RemotePeerAvatar};
@@ -19,19 +19,23 @@ use crate::input::{Action, EngineInput, MouseButton};
 use crate::physics::StalkerController;
 use crate::render_bridge::RenderBridge;
 use crate::ui_inventory::{InventoryManager, UiFontResource};
+use crate::ui_pause::layout::MenuArt;
 use crate::world_loader::{LevelLoadConfig, LoadedWorld, WorldLoader};
 use xray_audio::AudioManager;
 use xray_formats::scoc::ScocFile;
-use xray_formats::scop::{
-    classify_alife_section, ScopActorStats, ScopAlifeKind, ScopAlifePayload, ScopGraphAndQuests,
-    ScopWeatherState,
-};
+use xray_formats::scop::{ScopActorStats, ScopGraphAndQuests, ScopWeatherState};
 use xray_formats::spawns::{AlifeLevelChangerState, ServerShapeDef};
 use xray_formats::vfs_bridge::load_game_levels_from_vfs;
 use xray_formats::world_maps::GameLevelsConfig;
+use xray_formats::xml_ui::{UiTextureAtlasMap, UiViewport};
 use xray_net::{LevelChangeNotice, LevelChangePhase};
 use xray_render_dx12::Dx12Renderer;
 use xray_vfs::VirtualFileSystem;
+
+mod routes;
+mod invitation;
+use routes::{Invitation, RejectPosition};
+use invitation::TravelDialog;
 
 /// Normalize a raw level identifier or path (e.g. `"levels\\l02_garbage"` -> `"l02_garbage"`).
 pub fn canonical_level_name(raw: &str) -> String {
@@ -382,6 +386,7 @@ pub struct TravelPrompt {
     pub spawn_angles: [f32; 3],
     pub next_graph_vertex: u16,
     pub next_level_vertex: u32,
+    invitation: Invitation,
 }
 
 /// Persisted cross-level state snapshot held across `UnloadLevel -> LoadAssets`.
@@ -514,6 +519,11 @@ pub struct LevelTransitionManager {
     pub last_error: Option<String>,
     next_transition_id: u32,
     suppressed_changer_id: Option<u16>,
+    invitations: BTreeMap<u16, Invitation>,
+    reinvite_in: Option<f32>,
+    rejected_position: Option<RejectPosition>,
+    travel_dialog: Option<TravelDialog>,
+    pressed_travel_choice: Option<bool>,
     vfs_game_levels_attempted: bool,
 }
 
@@ -541,6 +551,11 @@ impl LevelTransitionManager {
             last_error: None,
             next_transition_id: 1,
             suppressed_changer_id: None,
+            invitations: BTreeMap::new(),
+            reinvite_in: None,
+            rejected_position: None,
+            travel_dialog: None,
+            pressed_travel_choice: None,
             vfs_game_levels_attempted: false,
         }
     }
@@ -593,56 +608,29 @@ impl LevelTransitionManager {
         world: Option<&LoadedWorld>,
         alife: Option<&AlifeManager>,
     ) {
+        self.discover_changers_with_vfs(level_name, world, alife, None);
+    }
+
+    pub(crate) fn discover_changers_with_vfs(
+        &mut self,
+        level_name: &str,
+        world: Option<&LoadedWorld>,
+        alife: Option<&AlifeManager>,
+        vfs: Option<&VirtualFileSystem>,
+    ) {
         let lvl = canonical_level_name(level_name);
         self.current_level = lvl.clone();
         self.changers.clear();
-        let mut seen_ids = BTreeSet::new();
-
-        if let Some(mgr) = alife {
-            for ent in mgr.entities.values() {
-                if ent.kind == ScopAlifeKind::LevelChanger
-                    && let Some(scop_ent) = &ent.source_scop
-                    && let ScopAlifePayload::LevelChanger(state) = &scop_ent.payload
-                    && let Some(vol) = LevelChangerVolume::from_alife_state(
-                        ent.id,
-                        ent.name.clone(),
-                        &lvl,
-                        ent.position,
-                        state,
-                    )
-                {
-                    seen_ids.insert(vol.entity_id);
-                    self.changers.push(vol);
-                }
-            }
-        }
-
-        if let Some(w) = world
-            && let Some(spawn) = &w.level_spawn
-        {
-            for pkt in &spawn.spawns {
-                let kind = classify_alife_section(pkt.id, &pkt.section);
-                if kind != ScopAlifeKind::LevelChanger || seen_ids.contains(&pkt.id) {
-                    continue;
-                }
-                if let Ok(state) = AlifeLevelChangerState::parse(pkt.version, &pkt.state_payload)
-                    && let Some(vol) = LevelChangerVolume::from_alife_state(
-                        pkt.id,
-                        pkt.name_replace.clone(),
-                        &lvl,
-                        pkt.position,
-                        &state,
-                    )
-                {
-                    seen_ids.insert(vol.entity_id);
-                    self.changers.push(vol);
-                }
-            }
-        }
-
+        self.invitations.clear();
+        self.active_prompt = None;
+        self.travel_dialog = None;
+        self.pressed_travel_choice = None;
+        self.suppressed_changer_id = None;
+        self.reinvite_in = None;
+        self.rejected_position = None;
+        self.discover_authored_changers(world, alife, vfs);
         for manual in &self.manual_changers {
-            if manual.source_level == lvl && !seen_ids.contains(&manual.entity_id) {
-                seen_ids.insert(manual.entity_id);
+            if manual.source_level == lvl && !self.changers.iter().any(|changer| changer.entity_id == manual.entity_id) {
                 self.changers.push(manual.clone());
             }
         }
@@ -677,7 +665,7 @@ impl LevelTransitionManager {
         local_slot: u8,
         networked: bool,
     ) -> Option<LevelChangeNotice> {
-        if self.state != TransitionState::Idle {
+        if self.state != TransitionState::Idle || self.active_prompt.is_some() {
             return None;
         }
         let matching = self
@@ -688,11 +676,13 @@ impl LevelTransitionManager {
 
         let Some(changer) = matching else {
             self.suppressed_changer_id = None;
-            self.active_prompt = None;
+            self.reinvite_in = None;
             return None;
         };
 
-        if self.suppressed_changer_id == Some(changer.entity_id) {
+        if self.suppressed_changer_id == Some(changer.entity_id)
+            && self.reinvite_in.is_none_or(|remaining| remaining > 0.0)
+        {
             return None;
         }
 
@@ -703,6 +693,8 @@ impl LevelTransitionManager {
         }
 
         let meta = lookup_level_metadata(&changer.target_level, self.game_levels.as_ref());
+        self.travel_dialog = None;
+        self.pressed_travel_choice = None;
         self.active_prompt = Some(TravelPrompt {
             changer_entity_id: changer.entity_id,
             changer_name: changer.name,
@@ -714,6 +706,7 @@ impl LevelTransitionManager {
             spawn_angles: changer.spawn_angles,
             next_graph_vertex: changer.next_graph_vertex,
             next_level_vertex: changer.next_level_vertex,
+            invitation: self.invitations.get(&changer.entity_id).cloned().unwrap_or_default(),
         });
         None
     }
@@ -725,6 +718,9 @@ impl LevelTransitionManager {
         networked: bool,
         audio: Option<&mut AudioManager>,
     ) -> Option<LevelChangeNotice> {
+        if self.active_prompt.as_ref().is_some_and(|prompt| !prompt.invitation.enabled) {
+            return None;
+        }
         let prompt = self.active_prompt.take()?;
         self.suppressed_changer_id = Some(prompt.changer_entity_id);
         if let Some(aud) = audio {
@@ -744,13 +740,41 @@ impl LevelTransitionManager {
         )
     }
 
-    /// Dismiss the active [`TravelPrompt`] and suppress re-triggering until leaving the volume.
+    /// Dismiss the invitation and queue the configured patrol reject position.
     pub fn cancel_prompt(&mut self, audio: Option<&mut AudioManager>) {
         if let Some(prompt) = self.active_prompt.take() {
             self.suppressed_changer_id = Some(prompt.changer_entity_id);
+            // Native invitations repeat after five seconds of contact.
+            // sr_teleport_logic.ltx waits until the actor leaves and re-enters.
+            self.reinvite_in = (!prompt.invitation.scripted).then_some(5.0);
+            self.rejected_position = prompt.invitation.reject;
             if let Some(aud) = audio {
                 aud.play_ui_close();
             }
+        }
+    }
+
+    pub(crate) fn advance_invitation_clock(&mut self, dt: f32) {
+        if let Some(remaining) = &mut self.reinvite_in {
+            *remaining -= dt;
+        }
+    }
+
+    pub(crate) fn take_reject_position(&mut self) -> Option<([f32; 3], Option<[f32; 2]>)> {
+        self.rejected_position.take().map(|reject| (reject.feet, reject.pitch_yaw))
+    }
+
+    pub(crate) fn prepare_travel_dialog(
+        &mut self,
+        vfs: Option<&VirtualFileSystem>,
+        size: [u32; 2],
+        language: &str,
+    ) {
+        if let Some(prompt) = &self.active_prompt
+            && self.travel_dialog.as_ref().is_none_or(|dialog| dialog.size != size)
+        {
+            self.travel_dialog = Some(TravelDialog::load(vfs, prompt, size, language)
+                .unwrap_or_else(|| TravelDialog::fallback(prompt, size)));
         }
     }
 
@@ -881,7 +905,7 @@ impl LevelTransitionManager {
         viewport_h: u32,
         local_slot: u8,
         networked: bool,
-        mut audio: Option<&mut AudioManager>,
+        audio: Option<&mut AudioManager>,
     ) -> Option<LevelChangeNotice> {
         if self.state != TransitionState::Idle || self.active_prompt.is_none() {
             return None;
@@ -890,18 +914,21 @@ impl LevelTransitionManager {
             self.cancel_prompt(audio);
             return None;
         }
-        if input.is_action_just_pressed(Action::Use) {
+        if networked && input.is_action_just_pressed(Action::Use) {
             return self.confirm_prompt(local_slot, networked, audio);
         }
+        self.prepare_travel_dialog(None, [viewport_w, viewport_h], "eng");
+        let choice = self.travel_dialog.as_ref().and_then(|dialog| dialog.choice_at(input.mouse_position()));
         if input.is_mouse_just_pressed(MouseButton::Left) {
-            let layout = TransitionUiLayout::compute(viewport_w, viewport_h);
-            let (mx, my) = input.mouse_position();
-            if point_in_rect(mx, my, layout.prompt_confirm_rect) {
-                return self.confirm_prompt(local_slot, networked, audio.as_deref_mut());
-            }
-            if point_in_rect(mx, my, layout.prompt_cancel_rect) {
-                self.cancel_prompt(audio);
-                return None;
+            self.pressed_travel_choice = choice;
+        }
+        if input.is_mouse_just_released(MouseButton::Left)
+            && self.pressed_travel_choice.take() == choice
+        {
+            match choice {
+                Some(true) => return self.confirm_prompt(local_slot, networked, audio),
+                Some(false) => self.cancel_prompt(audio),
+                None => {}
             }
         }
         None
@@ -1199,10 +1226,11 @@ impl LevelTransitionManager {
                     _ => {
                         let staged_alife = active.staged_alife.take();
                         *alife = staged_alife;
-                        self.discover_from_world_and_alife(
+                        self.discover_changers_with_vfs(
                             &active.target_level,
                             world.as_ref(),
                             alife.as_ref(),
+                            vfs,
                         );
 
                         if has_connected_peer && !active.local_ready_sent {
@@ -1294,6 +1322,18 @@ impl LevelTransitionManager {
         width: u32,
         height: u32,
         font: Option<&UiFontResource>,
+    ) -> u32 {
+        self.render_ui_with_atlas(renderer, vfs, width, height, font, None)
+    }
+
+    pub(crate) fn render_ui_with_atlas(
+        &self,
+        renderer: &mut Dx12Renderer,
+        vfs: Option<&VirtualFileSystem>,
+        width: u32,
+        height: u32,
+        font: Option<&UiFontResource>,
+        atlas: Option<&UiTextureAtlasMap>,
     ) -> u32 {
         let mut drawn = 0u32;
         let fw = width.max(64) as f32;
@@ -1415,61 +1455,20 @@ impl LevelTransitionManager {
         }
 
         if let Some(prompt) = &self.active_prompt {
-            renderer.ui_fill_rect([0.0, 0.0, fw, fh], [0.02, 0.03, 0.04, 0.42]);
-            renderer.ui_fill_rect(layout.prompt_panel_rect, [0.10, 0.12, 0.13, 0.96]);
-            renderer.ui_fill_rect(
-                [
-                    layout.prompt_panel_rect[0],
-                    layout.prompt_panel_rect[1],
-                    layout.prompt_panel_rect[2],
-                    32.0,
-                ],
-                [0.17, 0.22, 0.19, 0.98],
-            );
-            renderer.ui_fill_rect(layout.prompt_confirm_rect, [0.22, 0.56, 0.30, 0.96]);
-            renderer.ui_fill_rect(layout.prompt_cancel_rect, [0.48, 0.22, 0.22, 0.96]);
-            drawn += 5;
-
-            if let Some(f) = font {
-                let title = format!("Travel to {}?", prompt.target_title);
-                drawn += f.draw_text(
-                    renderer,
-                    &title,
-                    [layout.prompt_panel_rect[0] + 16.0, layout.prompt_panel_rect[1] + 8.0],
-                    16.0,
-                    [0.95, 0.94, 0.86, 1.0],
-                );
-                let sub = format!("Destination point: {}", prompt.target_point);
-                drawn += f.draw_text(
-                    renderer,
-                    &sub,
-                    [layout.prompt_panel_rect[0] + 16.0, layout.prompt_panel_rect[1] + 52.0],
-                    14.0,
-                    [0.82, 0.86, 0.82, 0.96],
-                );
-                drawn += f.draw_text(
-                    renderer,
-                    "[E] Confirm Travel",
-                    [layout.prompt_confirm_rect[0] + 12.0, layout.prompt_confirm_rect[1] + 7.0],
-                    14.0,
-                    [0.96, 0.98, 0.92, 1.0],
-                );
-                drawn += f.draw_text(
-                    renderer,
-                    "[Esc] Stay Here",
-                    [layout.prompt_cancel_rect[0] + 12.0, layout.prompt_cancel_rect[1] + 7.0],
-                    14.0,
-                    [0.96, 0.92, 0.92, 1.0],
-                );
-            }
+            let fallback;
+            let dialog = if let Some(dialog) = &self.travel_dialog {
+                dialog
+            } else {
+                fallback = TravelDialog::fallback(prompt, [width, height]);
+                &fallback
+            };
+            drawn += dialog.draw(&mut MenuArt {
+                renderer, vfs, atlas, vp: UiViewport::new(fw, fh),
+            }, font);
         }
 
         drawn
     }
-}
-
-fn point_in_rect(px: f32, py: f32, rect: [f32; 4]) -> bool {
-    px >= rect[0] && py >= rect[1] && px <= rect[0] + rect[2] && py <= rect[1] + rect[3]
 }
 
 #[cfg(test)]
@@ -1519,9 +1518,13 @@ mod tests {
         assert_eq!(prompt.target_level, "l02_garbage");
         assert_eq!(prompt.target_title, "Garbage");
 
-        // Cancel suppresses re-opening until stepping out
+        // Native invitations wait five seconds before repeating in the same volume.
         mgr.cancel_prompt(None);
         assert!(mgr.active_prompt.is_none());
+        mgr.advance_invitation_clock(5.01);
+        mgr.scan_player_triggers([13.0, 1.0, 241.0], 0, false);
+        assert!(mgr.active_prompt.is_some());
+        mgr.cancel_prompt(None);
         assert!(mgr.scan_player_triggers([13.0, 1.0, 241.0], 0, false).is_none());
         assert!(mgr.active_prompt.is_none());
 
@@ -1539,6 +1542,39 @@ mod tests {
         assert_eq!(notice.phase, LevelChangePhase::PrepareTransition);
         assert_eq!(notice.target_level, "zaton");
         assert_eq!(mgr.state, TransitionState::SavingPlayerState);
+    }
+
+    #[test]
+    fn scripted_routes_wait_for_confirmation_and_rearm_on_reentry() {
+        let mut mgr = LevelTransitionManager::new("l02_garbage");
+        let spawn = [10.0, 2.0, 20.0];
+        mgr.register_changer(LevelChangerVolume::spherical(
+            1, "Garbage route", "l02_garbage", "l01_escape", [0.0; 3],
+            2.0, spawn, [0.0; 3], false,
+        ));
+        mgr.invitations.insert(1, Invitation {
+            scripted: true,
+            reject: Some(RejectPosition { feet: [3.0, 0.0, 0.0], pitch_yaw: None }),
+            ..Invitation::default()
+        });
+
+        mgr.scan_player_triggers([0.0; 3], 0, false);
+        assert_eq!(mgr.state, TransitionState::Idle);
+        assert!(mgr.active_prompt.is_some());
+        mgr.scan_player_triggers([5.0; 3], 0, false);
+        assert!(mgr.active_prompt.is_some(), "open dialog survives trigger scans");
+        mgr.cancel_prompt(None);
+        assert_eq!(mgr.take_reject_position(), Some(([3.0, 0.0, 0.0], None)));
+        mgr.advance_invitation_clock(6.0);
+        mgr.scan_player_triggers([0.0; 3], 0, false);
+        assert!(mgr.active_prompt.is_none());
+        mgr.scan_player_triggers([5.0; 3], 0, false);
+        mgr.scan_player_triggers([0.0; 3], 0, false);
+        mgr.confirm_prompt(0, false, None);
+        assert_eq!(mgr.state, TransitionState::SavingPlayerState);
+        let active = mgr.active_transition.as_ref().unwrap();
+        assert_eq!(active.target_level, "l01_escape");
+        assert_eq!(active.spawn_pos, spawn);
     }
 
     #[test]
