@@ -347,7 +347,7 @@ fn run_engine(args: LaunchArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let config = EngineConfig {
         window: WindowConfig {
-            title: "X-Ray Monolith Engine".to_string(),
+            title: "S.T.A.L.K.E.R.: Anomaly".to_string(),
             width: args.width,
             height: args.height,
             visible: !args.headless,
