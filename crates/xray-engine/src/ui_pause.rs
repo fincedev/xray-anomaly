@@ -285,9 +285,6 @@ impl PauseMenu {
         self.page != Page::Closed
     }
 
-    pub fn has_native_cursor(&self) -> bool {
-        self.layouts.cursor.is_some()
-    }
 
     pub fn open(&mut self) {
         self.at_title = false;
@@ -814,16 +811,6 @@ impl PauseMenu {
                 rect,
                 FontAlignment::Center,
                 [1.0, 0.77, 0.65, 1.0],
-            );
-        }
-        if let Some(sequence) = &self.layouts.cursor {
-            let x = vp.screen_to_virtual_width(cursor.0);
-            let y = vp.screen_to_virtual_height(cursor.1);
-            art.draw(
-                sequence.frame(),
-                [x, y, 40.0 * vp.kx(), 40.0],
-                Some([0.0, 0.0, 40.0, 40.0]),
-                [1.0; 4],
             );
         }
     }

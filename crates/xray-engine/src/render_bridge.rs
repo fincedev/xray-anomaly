@@ -348,6 +348,9 @@ pub struct RenderBridge {
     ui_equipment_tex: Option<DescriptorIndex>,
     ui_grid_tex: Option<DescriptorIndex>,
     inventory_atlas: Option<UiTextureAtlasMap>,
+    ui_cursor: Option<crate::ui_pause::layout::CursorSequence>,
+    queued_cursor: Option<(f32, f32)>,
+    pub(crate) ui_cursor_drawn: bool,
 }
 
 impl RenderBridge {
@@ -413,6 +416,9 @@ impl RenderBridge {
             ui_equipment_tex: None,
             ui_grid_tex: None,
             inventory_atlas: None,
+            ui_cursor: None,
+            queued_cursor: None,
+            ui_cursor_drawn: false,
         })
     }
 
@@ -924,7 +930,34 @@ impl RenderBridge {
             self.inventory_atlas = Some(load_ui_texture_atlases_from_vfs(vfs).unwrap_or_default());
         }
         menu.render(renderer, fonts, [width, height], single_player, vfs, self.inventory_atlas.as_ref(), cursor);
+        self.ui_cursor_drawn = self.draw_ui_cursor(renderer, vfs, [width, height], cursor);
         renderer.ui_flush(width, height)
+    }
+
+    pub(crate) fn load_ui_cursor(&mut self, vfs: &VirtualFileSystem) {
+        self.ui_cursor = crate::ui_pause::layout::CursorSequence::read(vfs);
+        self.ui_cursor_drawn = false;
+    }
+
+    pub(crate) fn queue_ui_cursor(&mut self, position: Option<(f32, f32)>) {
+        self.queued_cursor = position;
+    }
+
+    fn draw_ui_cursor(
+        &self,
+        renderer: &mut Dx12Renderer,
+        vfs: Option<&VirtualFileSystem>,
+        [width, height]: [u32; 2],
+        position: (f32, f32),
+    ) -> bool {
+        self.ui_cursor.as_ref().is_some_and(|cursor| cursor.draw(
+            &mut crate::ui_pause::layout::MenuArt {
+                renderer, vfs, atlas: self.inventory_atlas.as_ref(),
+                vp: xray_formats::xml_ui::UiViewport::new(width as f32, height as f32),
+            },
+            position,
+            [width, height],
+        ))
     }
 
     pub(crate) fn reset_pause_fonts(&mut self) {
@@ -1231,6 +1264,8 @@ impl RenderBridge {
         dt: f32,
         elapsed_sec: f32,
     ) -> WinResult<FrameRenderStats> {
+        let cursor = self.queued_cursor.take();
+        self.ui_cursor_drawn = false;
         if let Some(w) = world
             && !self.world_synced
         {
@@ -1752,6 +1787,10 @@ impl RenderBridge {
                     stats.ui_elements_drawn += lt.render_ui(renderer, vfs, width, height, font_ref);
                 }
             }
+            self.ui_cursor_drawn = cursor.is_some_and(|position| {
+                self.draw_ui_cursor(renderer, vfs, [width, height], position)
+            });
+            stats.ui_elements_drawn += u32::from(self.ui_cursor_drawn);
             renderer.ui_flush(width, height)?;
         }
 

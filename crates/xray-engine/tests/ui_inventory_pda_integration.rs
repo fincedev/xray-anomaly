@@ -124,6 +124,47 @@ fn escape_pauses_the_level_and_options_apply_only_when_accepted() {
 }
 
 #[test]
+fn relative_mouse_turns_past_a_full_rotation_and_stops_in_ui() {
+    let mut runtime = EngineRuntime::new(EngineConfig {
+        window: WindowConfig { visible: false, ..Default::default() },
+        ..Default::default()
+    }, false).unwrap();
+    let pointer = (runtime.window.width() as f32 - 1.0, 20.0);
+    runtime.input.on_mouse_move(pointer.0, pointer.1);
+    let mut turn = 0.0;
+    for _ in 0..10 {
+        let previous = runtime.camera.yaw;
+        runtime.window.push_synthetic_event(WindowEvent::MouseDelta { dx: 500.0, dy: 0.0 });
+        assert!(runtime.step_frame().unwrap());
+        turn += (runtime.camera.yaw - previous).rem_euclid(std::f32::consts::TAU);
+    }
+    assert!((turn - 5000.0 * runtime.input.sensitivity()).abs() < 1e-4);
+    assert!(turn > std::f32::consts::TAU);
+    assert_eq!(runtime.input.mouse_position(), pointer);
+
+    for key in [EngineInput::VK_TAB, EngineInput::VK_KEY_P] {
+        let yaw = runtime.camera.yaw;
+        runtime.window.push_synthetic_event(WindowEvent::KeyDown { vk: key });
+        assert!(runtime.step_frame().unwrap());
+        assert!(!runtime.input.is_cursor_locked());
+        runtime.window.push_synthetic_event(WindowEvent::KeyUp { vk: key });
+        runtime.window.push_synthetic_event(WindowEvent::MouseDelta { dx: 500.0, dy: 0.0 });
+        runtime.window.push_synthetic_event(WindowEvent::MouseMove { x: 100.0, y: 120.0 });
+        assert!(runtime.step_frame().unwrap());
+        assert_eq!(runtime.camera.yaw, yaw);
+        assert_eq!(runtime.input.mouse_position(), (100.0, 120.0));
+
+        runtime.window.push_synthetic_event(WindowEvent::KeyDown { vk: key });
+        assert!(runtime.step_frame().unwrap());
+        assert!(runtime.input.is_cursor_locked());
+        runtime.window.push_synthetic_event(WindowEvent::KeyUp { vk: key });
+        runtime.window.push_synthetic_event(WindowEvent::MouseDelta { dx: 500.0, dy: 0.0 });
+        assert!(runtime.step_frame().unwrap());
+        assert!((runtime.camera.yaw - yaw - 500.0 * runtime.input.sensitivity()).abs() < 1e-4);
+    }
+}
+
+#[test]
 fn manual_crouch_blends_the_camera_in_both_directions() {
     let mut runtime = EngineRuntime::new(EngineConfig {
         window: WindowConfig { visible: false, ..Default::default() },

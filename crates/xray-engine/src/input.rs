@@ -147,6 +147,17 @@ impl EngineInput {
         self.mouse_delta.1 += dy;
     }
 
+    pub(crate) fn sync_mouse_position(&mut self, x: f32, y: f32) {
+        self.mouse_pos = (x, y);
+        self.mouse_delta = (0.0, 0.0);
+    }
+
+    pub(crate) fn release_on_focus_loss(&mut self) {
+        self.key_down.fill(false);
+        self.mouse_down.fill(false);
+        self.begin_frame();
+    }
+
     /// Record mouse button down
     pub fn on_mouse_down(&mut self, button: MouseButton) {
         let idx = button as usize;
@@ -355,6 +366,9 @@ impl EngineInput {
     }
 
     pub fn set_cursor_locked(&mut self, locked: bool) {
+        if self.cursor_locked != locked {
+            self.mouse_delta = (0.0, 0.0);
+        }
         self.cursor_locked = locked;
     }
 }

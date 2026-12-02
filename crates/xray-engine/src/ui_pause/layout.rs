@@ -380,7 +380,6 @@ pub(super) struct MenuLayouts {
     pub quit: Option<crate::ui_message_box::MessageBox>,
     loaded_for: Option<(u8, &'static str)>,
     localization: Option<LocalizationTable>,
-    pub cursor: Option<CursorSequence>,
 }
 
 impl MenuLayouts {
@@ -415,7 +414,6 @@ impl MenuLayouts {
                 }
             }
             self.localization = Some(table);
-            self.cursor = CursorSequence::read(vfs);
         }
         let table = self.localization.as_ref();
         self.main = load_ui_xml_for_viewport_from_vfs(vfs, "ui_mm_main.xml", &viewport)
@@ -439,7 +437,7 @@ impl MenuLayouts {
     }
 }
 
-pub(super) struct CursorSequence {
+pub(crate) struct CursorSequence {
     frames: Vec<String>,
     fps: u32,
     ping_pong: bool,
@@ -447,7 +445,7 @@ pub(super) struct CursorSequence {
 }
 
 impl CursorSequence {
-    fn read(vfs: &VirtualFileSystem) -> Option<Self> {
+    pub(crate) fn read(vfs: &VirtualFileSystem) -> Option<Self> {
         let text = vfs
             .read_to_string_lossy("textures/ui/ui_ani_cursor.seq")
             .ok()?;
@@ -470,11 +468,23 @@ impl CursorSequence {
         })
     }
 
-    pub fn frame(&self) -> &str {
+    fn frame(&self) -> &str {
         let n = self.frames.len();
         let frame = (self.start.elapsed().as_millis() / u128::from(1000 / self.fps)) as usize;
         let index = frame % if self.ping_pong { 2 * n } else { n };
         &self.frames[if index < n { index } else { 2 * n - index - 1 }]
+    }
+
+    pub(crate) fn draw(&self, art: &mut MenuArt<'_>, (x, y): (f32, f32), [width, height]: [u32; 2]) -> bool {
+        if !(0.0..width as f32).contains(&x) || !(0.0..height as f32).contains(&y) {
+            return false;
+        }
+        art.draw(
+            self.frame(),
+            [art.vp.screen_to_virtual_width(x), art.vp.screen_to_virtual_height(y), 40.0 * art.vp.kx(), 40.0],
+            Some([0.0, 0.0, 40.0, 40.0]),
+            [1.0; 4],
+        )
     }
 }
 

@@ -3,21 +3,23 @@
 //! Provides pure-Rust window creation, message dispatching, and raw hardware
 //! input event forwarding for DirectX 12 rendering and X-Ray game loop ticks.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, PeekMessageW, PostQuitMessage,
+    AdjustWindowRectEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, IsIconic, PeekMessageW, PostQuitMessage,
     LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, MSG,
     PM_REMOVE, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    HTCLIENT, IDC_ARROW, WM_SETCURSOR, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    HCURSOR, HTCLIENT, IDC_ARROW, WindowFromPoint, WM_INPUT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
     GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT,
 };
 
@@ -67,17 +69,63 @@ pub enum WindowEvent {
     KeyDown { vk: usize },
     KeyUp { vk: usize },
     MouseMove { x: f32, y: f32 },
+    MouseDelta { dx: f32, dy: f32 },
     MouseDown { button: MouseButton },
     MouseUp { button: MouseButton },
     MouseWheel { delta: f32 },
     FocusChanged(bool),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorMode {
+    Captured,
+    Hidden,
+    System,
+    Drawn,
+}
+
 struct WindowInternalState {
     events: Mutex<Vec<WindowEvent>>,
     is_closed: AtomicBool,
-    menu_cursor: AtomicBool,
-    native_menu_cursor: AtomicBool,
+    cursor_mode: Cell<CursorMode>,
+    cursor_clip: Cell<Option<RECT>>,
+    arrow: HCURSOR,
+}
+
+impl WindowInternalState {
+    fn release_clip(&self) {
+        if self.cursor_clip.take().is_some() {
+            unsafe { let _ = ClipCursor(None); }
+        }
+    }
+
+    fn update_clip(&self, hwnd: HWND) {
+        if self.cursor_mode.get() != CursorMode::Captured
+            || unsafe { GetForegroundWindow() != hwnd || IsIconic(hwnd).as_bool() }
+        {
+            self.release_clip();
+            return;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_err() || client.right <= 0 || client.bottom <= 0 {
+            self.release_clip();
+            return;
+        }
+        let mut center = POINT { x: client.right / 2, y: client.bottom / 2 };
+        if !unsafe { ClientToScreen(hwnd, &mut center) }.as_bool() {
+            self.release_clip();
+            return;
+        }
+        let clip = RECT { left: center.x, right: center.x + 1, top: center.y, bottom: center.y + 1 };
+        if self.cursor_clip.get() != Some(clip) && unsafe { ClipCursor(Some(&clip)) }.is_ok() {
+            self.cursor_clip.set(Some(clip));
+        }
+    }
+
+    fn set_client_cursor(&self, hwnd: HWND) {
+        let arrow = self.cursor_mode.get() == CursorMode::System || unsafe { GetForegroundWindow() != hwnd };
+        unsafe { SetCursor(arrow.then_some(self.arrow)); }
+    }
 }
 
 pub struct EngineWindow {
@@ -99,6 +147,7 @@ impl EngineWindow {
         borderless: bool,
     ) -> Result<Self, windows::core::Error> {
         let instance = unsafe { GetModuleHandleW(None)? };
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW)? };
         let class_name = w!("XRayMonolithEngineClass");
 
         // Register window class once
@@ -112,7 +161,7 @@ impl EngineWindow {
                 cbWndExtra: 0,
                 hInstance: instance.into(),
                 hIcon: Default::default(),
-                hCursor: Default::default(),
+                hCursor: arrow,
                 hbrBackground: Default::default(),
                 lpszMenuName: windows::core::PCWSTR::null(),
                 lpszClassName: class_name,
@@ -149,8 +198,9 @@ impl EngineWindow {
         let state = Box::new(WindowInternalState {
             events: Mutex::new(Vec::with_capacity(32)),
             is_closed: AtomicBool::new(false),
-            menu_cursor: AtomicBool::new(false),
-            native_menu_cursor: AtomicBool::new(false),
+            cursor_mode: Cell::new(CursorMode::System),
+            cursor_clip: Cell::new(None),
+            arrow,
         });
 
         let hwnd = unsafe {
@@ -184,6 +234,10 @@ impl EngineWindow {
             state,
         };
         if config.visible {
+            // Keep the legacy button and pointer messages for UI while reading raw gameplay motion.
+            unsafe { RegisterRawInputDevices(&[RAWINPUTDEVICE {
+                usUsagePage: 0x01, usUsage: 0x02, hwndTarget: hwnd, ..Default::default()
+            }], size_of::<RAWINPUTDEVICE>() as u32)?; }
             if borderless {
                 window.toggle_fullscreen()?;
                 if let Some((_, placement)) = &mut window.windowed {
@@ -273,9 +327,32 @@ impl EngineWindow {
         }
     }
 
-    pub(crate) fn set_menu_cursor(&self, visible: bool, native: bool) {
-        self.state.menu_cursor.store(visible, Ordering::Relaxed);
-        self.state.native_menu_cursor.store(native, Ordering::Relaxed);
+    pub(crate) fn set_cursor_mode(&self, mode: CursorMode, input: &mut EngineInput) {
+        input.set_cursor_locked(mode == CursorMode::Captured);
+        let previous = self.state.cursor_mode.replace(mode);
+        let was_clipped = self.state.cursor_clip.get().is_some();
+        self.state.update_clip(self.hwnd);
+        if previous == mode && was_clipped == self.state.cursor_clip.get().is_some() {
+            return;
+        }
+        if !self.is_foreground() {
+            return;
+        }
+        let mut pointer = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pointer).is_ok() && WindowFromPoint(pointer) == self.hwnd
+                && ScreenToClient(self.hwnd, &mut pointer).as_bool()
+                && (0..self.width as i32).contains(&pointer.x)
+                && (0..self.height as i32).contains(&pointer.y)
+            {
+                if matches!(mode, CursorMode::System | CursorMode::Drawn)
+                    && !matches!(previous, CursorMode::System | CursorMode::Drawn)
+                {
+                    input.sync_mouse_position(pointer.x as f32, pointer.y as f32);
+                }
+                self.state.set_client_cursor(self.hwnd);
+            }
+        }
     }
 
     /// Pump Windows event queue and dispatch to `EngineInput`
@@ -320,6 +397,11 @@ impl EngineWindow {
                 WindowEvent::MouseMove { x, y } => {
                     input.on_mouse_move(x, y);
                 }
+                WindowEvent::MouseDelta { dx, dy } => {
+                    if input.is_cursor_locked() {
+                        input.on_mouse_delta(dx, dy);
+                    }
+                }
                 WindowEvent::MouseDown { button } => {
                     input.on_mouse_down(button);
                 }
@@ -329,7 +411,18 @@ impl EngineWindow {
                 WindowEvent::MouseWheel { delta } => {
                     input.on_mouse_wheel(delta);
                 }
-                WindowEvent::FocusChanged(_) => {}
+                WindowEvent::FocusChanged(false) => input.release_on_focus_loss(),
+                WindowEvent::FocusChanged(true) => {}
+            }
+        }
+
+        // WM_MOUSEMOVE stops at the client boundary. Keep the UI pointer in sync when it leaves.
+        if matches!(self.state.cursor_mode.get(), CursorMode::System | CursorMode::Drawn)
+            && self.is_foreground()
+        {
+            let mut pointer = POINT::default();
+            if unsafe { GetCursorPos(&mut pointer).is_ok() && ScreenToClient(self.hwnd, &mut pointer).as_bool() } {
+                input.on_mouse_move(pointer.x as f32, pointer.y as f32);
             }
         }
 
@@ -339,6 +432,7 @@ impl EngineWindow {
 
 impl Drop for EngineWindow {
     fn drop(&mut self) {
+        self.state.release_clip();
         if !self.hwnd.0.is_null() {
             unsafe {
                 // Clear user data before destroying
@@ -359,17 +453,9 @@ unsafe extern "system" fn wnd_proc(
     if user_data != 0 {
         let state = unsafe { &*(user_data as *const WindowInternalState) };
         match msg {
-            WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT
-                && state.menu_cursor.load(Ordering::Relaxed) =>
-            {
-                if state.native_menu_cursor.load(Ordering::Relaxed) {
-                    unsafe { SetCursor(None); }
-                    return LRESULT(1);
-                }
-                if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_ARROW) } {
-                    unsafe { SetCursor(Some(cursor)); }
-                    return LRESULT(1);
-                }
+            WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
+                state.set_client_cursor(hwnd);
+                return LRESULT(1);
             }
             WM_CLOSE => {
                 let mut guard = state.events.lock().unwrap();
@@ -377,6 +463,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                state.release_clip();
                 state.is_closed.store(true, Ordering::SeqCst);
                 unsafe { PostQuitMessage(0) };
                 return LRESULT(0);
@@ -400,7 +487,27 @@ unsafe extern "system" fn wnd_proc(
                 guard.push(WindowEvent::KeyUp { vk });
                 return LRESULT(0);
             }
+            WM_INPUT if state.cursor_mode.get() == CursorMode::Captured => {
+                let mut packet = RAWINPUT::default();
+                let mut size = size_of::<RAWINPUT>() as u32;
+                let read = unsafe { GetRawInputData(
+                    HRAWINPUT(lparam.0 as *mut _), RID_INPUT, Some((&mut packet as *mut RAWINPUT).cast()),
+                    &mut size, size_of::<RAWINPUTHEADER>() as u32,
+                ) };
+                if read == size_of::<RAWINPUT>() as u32 && packet.header.dwType == RIM_TYPEMOUSE.0 {
+                    let mouse = unsafe { packet.data.mouse };
+                    if mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+                        state.events.lock().unwrap().push(WindowEvent::MouseDelta {
+                            dx: mouse.lLastX as f32, dy: mouse.lLastY as f32,
+                        });
+                    }
+                }
+                // DefWindowProc releases the foreground raw-input packet.
+            }
             WM_MOUSEMOVE => {
+                if state.cursor_mode.get() == CursorMode::Captured {
+                    return LRESULT(0);
+                }
                 let x = (lparam.0 as i16) as f32;
                 let y = ((lparam.0 >> 16) as i16) as f32;
                 let mut guard = state.events.lock().unwrap();
@@ -461,6 +568,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_KILLFOCUS => {
+                state.release_clip();
                 let mut guard = state.events.lock().unwrap();
                 guard.push(WindowEvent::FocusChanged(false));
                 return LRESULT(0);

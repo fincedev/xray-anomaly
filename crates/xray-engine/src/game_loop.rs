@@ -18,7 +18,7 @@ use crate::timer::EngineTimer;
 use crate::ui_inventory::{InventoryManager, ItemGridIndex};
 use crate::ui_pda::PdaManager;
 use crate::ui_pause::{Extras, MenuOutcome, MenuSettings, PauseMenu};
-use crate::window::{EngineWindow, WindowConfig};
+use crate::window::{CursorMode, EngineWindow, WindowConfig};
 use crate::world_loader::{LevelLoadConfig, LoadedWorld, WorldLoader};
 use xray_audio::{AudioListener, AudioManager, AudioManagerConfig};
 use xray_formats::scoc::ScocFile;
@@ -238,6 +238,7 @@ impl EngineRuntime {
         self.pause_menu.reset_layouts();
         if let Some(bridge) = &mut self.render_bridge {
             bridge.reset_pause_fonts();
+            bridge.load_ui_cursor(&vfs);
         }
         self.inventory.load_item_picker_default(&vfs);
         self.item_grid_index = None;
@@ -296,6 +297,24 @@ impl EngineRuntime {
         Ok(())
     }
 
+    fn sync_cursor(&mut self) {
+        let pointer_visible = self.pause_menu.is_open()
+            || (!self.hud_weapon.backpack_blocks_input()
+                && (self.inventory.is_modal_open() || self.pda.open || self.level_transition.is_modal_open()));
+        let mode = if self.level_transition.is_loading() {
+            CursorMode::Hidden
+        } else if pointer_visible {
+            if self.render_bridge.as_ref().is_some_and(|bridge| bridge.ui_cursor_drawn) {
+                CursorMode::Drawn
+            } else {
+                CursorMode::System
+            }
+        } else {
+            CursorMode::Captured
+        };
+        self.window.set_cursor_mode(mode, &mut self.input);
+    }
+
     fn render_pause_menu(&mut self) -> windows::core::Result<()> {
         if let (Some(renderer), Some(bridge)) = (&mut self.renderer, &mut self.render_bridge) {
             renderer.begin_frame()?;
@@ -304,6 +323,7 @@ impl EngineRuntime {
             )?;
             renderer.end_frame(self.config.vsync)?;
         }
+        self.sync_cursor();
         Ok(())
     }
 
@@ -312,7 +332,7 @@ impl EngineRuntime {
         self.pause_menu.open_title();
         self.pause_menu.refresh_saves(self.vfs.as_deref());
         self.audio.set_gameplay_paused(true);
-        self.input.set_cursor_locked(false);
+        self.sync_cursor();
     }
 
     /// Shared level and save entry point for the launcher and title menu.
@@ -322,7 +342,9 @@ impl EngineRuntime {
         level: Option<String>,
         save: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.window.set_cursor_mode(CursorMode::Hidden, &mut self.input);
         let result = self.start_game_with_loading_screen(vfs, level, save);
+        self.sync_cursor();
         self.timer.skip_frame();
         if self.running { result } else { Ok(()) }
     }
@@ -363,7 +385,6 @@ impl EngineRuntime {
         eprintln!("[engine] Level loaded and synced to GPU successfully");
         self.pause_menu.close();
         self.audio.set_gameplay_paused(false);
-        self.input.set_cursor_locked(self.config.window.visible);
         Ok(())
     }
 
@@ -456,6 +477,8 @@ impl EngineRuntime {
         if let (Some(r), Some(rb)) = (&mut self.renderer, &mut self.render_bridge) {
             let animated_camera = self.hud_weapon.backpack_camera_offset()
                 .map(|offset| self.camera.with_render_offset(&offset));
+            rb.queue_ui_cursor((!self.input.is_cursor_locked() && !self.level_transition.is_loading())
+                .then(|| self.input.mouse_position()));
             r.begin_frame()?;
             rb.render_frame_with_transition(
                 r,
@@ -473,6 +496,7 @@ impl EngineRuntime {
             )?;
             r.end_frame(self.config.vsync)?;
         }
+        self.sync_cursor();
         Ok(())
     }
 
@@ -770,13 +794,13 @@ impl EngineRuntime {
         if self.pause_menu.is_open() {
             match self.pause_menu.handle_input(&self.input, width, height) {
                 MenuOutcome::Quit => {
+                    self.window.set_cursor_mode(CursorMode::System, &mut self.input);
                     self.running = false;
                     return Ok(false);
                 }
                 MenuOutcome::Resume => {
                     self.audio.set_gameplay_paused(false);
-                    self.window.set_menu_cursor(false, false);
-                    self.input.set_cursor_locked(true);
+                    self.sync_cursor();
                     self.timer.skip_frame();
                     return Ok(true);
                 }
@@ -818,9 +842,8 @@ impl EngineRuntime {
             self.audio.set_gameplay_paused(true);
         }
         let menu_open = self.pause_menu.is_open();
-        self.window.set_menu_cursor(menu_open, self.pause_menu.has_native_cursor());
         if menu_open && self.network.is_none() {
-            self.input.set_cursor_locked(false);
+            self.sync_cursor();
             self.timer.skip_frame();
             if render_active {
                 self.render_pause_menu()?;
@@ -829,8 +852,7 @@ impl EngineRuntime {
         }
 
         if self.network.is_none() && self.level_transition.active_prompt.is_some() {
-            self.input.set_cursor_locked(false);
-            self.window.set_menu_cursor(true, false);
+            self.sync_cursor();
             self.level_transition.prepare_travel_dialog(
                 self.vfs.as_deref(), [width, height], self.inventory.ui_language(),
             );
@@ -839,9 +861,8 @@ impl EngineRuntime {
             self.timer.skip_frame();
             if self.level_transition.active_prompt.is_none() {
                 self.audio.set_gameplay_paused(false);
-                self.window.set_menu_cursor(false, false);
-                self.input.set_cursor_locked(!self.level_transition.is_loading());
             }
+            self.sync_cursor();
             if render_active {
                 self.render_world_frame(0.0)?;
             }
@@ -855,7 +876,7 @@ impl EngineRuntime {
 
         // If a multi-stage level transition is active, pump network sync + advance loader + render loading screen
         if self.level_transition.is_loading() {
-            self.input.set_cursor_locked(false);
+            self.sync_cursor();
             let local_slot = self.network.as_ref().map_or(0, NetworkSession::local_slot);
             if let Some(session) = self.network.as_mut() {
                 if let Ok(deltas) = session.update()
@@ -905,7 +926,7 @@ impl EngineRuntime {
                     self.hud.health = mgr.actor_stats.health.clamp(0.0, 1.0);
                     self.hud.stamina = mgr.actor_stats.stamina.clamp(0.0, 1.0);
                 }
-                self.input.set_cursor_locked(true);
+                self.sync_cursor();
             }
 
             if render_active && let (Some(r), Some(rb)) = (&mut self.renderer, &mut self.render_bridge) {
@@ -986,7 +1007,7 @@ impl EngineRuntime {
             || self.pda.open
             || self.level_transition.is_modal_open()
             || inventory_input_locked || menu_open;
-        self.input.set_cursor_locked(!menu_open && (inventory_input_locked || !modal_open));
+        self.sync_cursor();
         if !modal_open {
             for slot in 0..crate::ui_inventory::QUICK_SLOT_COUNT {
                 if self.input.is_key_just_pressed(EngineInput::VK_F1 + slot) {
@@ -1171,8 +1192,7 @@ impl EngineRuntime {
                 self.level_transition.prepare_travel_dialog(
                     self.vfs.as_deref(), [vw, vh], self.inventory.ui_language(),
                 );
-                self.input.set_cursor_locked(false);
-                self.window.set_menu_cursor(true, false);
+                self.sync_cursor();
                 if self.network.is_none() {
                     self.audio.set_gameplay_paused(true);
                 }
@@ -1270,7 +1290,7 @@ impl EngineRuntime {
             || self.level_transition.is_modal_open()
             || menu_open;
         let backpack_transition = self.hud_weapon.backpack_blocks_input();
-        self.input.set_cursor_locked(!menu_open && (backpack_transition || !ui_open_after));
+        self.sync_cursor();
         self.hud.show_crosshair =
             !ui_open_after && !backpack_transition && self.hud_weapon.state != WeaponState::Aiming;
 
