@@ -21,6 +21,10 @@ pub const DEFAULT_FAR_Z: f32 = 1000.0;
 pub(crate) struct HeadBobbing {
     walk: [f32; 2],
     run: [f32; 2],
+    limp: [f32; 2],
+    limp_health: [f32; 2],
+    limp_power: [f32; 2],
+    limping: bool,
     time: f32,
     weight: f32,
     pub(crate) factor: f32,
@@ -32,6 +36,10 @@ impl Default for HeadBobbing {
         Self {
             walk: [0.005, 6.26],
             run: [0.0075, 6.74],
+            limp: [0.011, 4.6],
+            limp_health: [0.09, 0.12],
+            limp_power: [0.18, 0.29],
+            limping: false,
             time: 0.0,
             weight: 0.0,
             factor: 1.0,
@@ -45,18 +53,28 @@ impl HeadBobbing {
         self.time = 0.0;
         self.weight = 0.0;
         self.angle = [0.0; 2];
+        self.limping = false;
     }
 
     pub(crate) fn configure(&mut self, settings: &xray_core::ltx_loader::OwnedLtxDocument) {
         let [walk_amplitude, walk_speed] = &mut self.walk;
         let [run_amplitude, run_speed] = &mut self.run;
-        for (key, value) in [
-            ("walk_amplitude", walk_amplitude),
-            ("walk_speed", walk_speed),
-            ("run_amplitude", run_amplitude),
-            ("run_speed", run_speed),
+        let [limp_amplitude, limp_speed] = &mut self.limp;
+        let [limping_health_begin, limping_health_end] = &mut self.limp_health;
+        let [limping_power_begin, limping_power_end] = &mut self.limp_power;
+        for (section, key, value) in [
+            ("bobbing_effector", "walk_amplitude", walk_amplitude),
+            ("bobbing_effector", "walk_speed", walk_speed),
+            ("bobbing_effector", "run_amplitude", run_amplitude),
+            ("bobbing_effector", "run_speed", run_speed),
+            ("bobbing_effector", "limp_amplitude", limp_amplitude),
+            ("bobbing_effector", "limp_speed", limp_speed),
+            ("actor_condition", "limping_health_begin", limping_health_begin),
+            ("actor_condition", "limping_health_end", limping_health_end),
+            ("actor_condition", "limping_power_begin", limping_power_begin),
+            ("actor_condition", "limping_power_end", limping_power_end),
         ] {
-            if let Some(setting) = settings.read_str("bobbing_effector", key)
+            if let Some(setting) = settings.read_str(section, key)
                 .and_then(|text| text.parse::<f32>().ok())
                 .filter(|setting| setting.is_finite() && *setting >= 0.0)
             {
@@ -65,10 +83,19 @@ impl HeadBobbing {
         }
     }
 
-    pub(crate) fn step(&mut self, dt: f32, moving: bool, sprinting: bool, crouching: bool) {
+    pub(crate) fn update_limp(&mut self, [health, power]: [f32; 2]) -> bool {
+        if health < self.limp_health[0] || power < self.limp_power[0] {
+            self.limping = true;
+        } else if health > self.limp_health[1] && power > self.limp_power[1] {
+            self.limping = false;
+        }
+        self.limping
+    }
+
+    pub(crate) fn step(&mut self, dt: f32, moving: bool, accelerated: bool, limping: bool, crouching: bool) {
         self.time += dt;
         self.weight = (self.weight + if moving { 5.0 * dt } else { -5.0 * dt }).clamp(0.0, 1.0);
-        let [amplitude, speed] = if sprinting { self.run } else { self.walk };
+        let [amplitude, speed] = if accelerated { self.run } else if limping { self.limp } else { self.walk };
         let crouch = if crouching { 0.75 } else { 1.0 };
         let amplitude = amplitude * crouch * self.weight * self.factor;
         let (sin, cos) = (self.time * speed * crouch).sin_cos();

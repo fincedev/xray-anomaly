@@ -1075,6 +1075,44 @@ impl OmfMotions {
 
         accumulate_world_pose(skeleton, &local_by_skel_id)
     }
+
+    /// Mix weighted local bone keys before composing the hierarchy. HUD clips
+    /// can come from different OMFs, each with its own track order.
+    pub fn evaluate_mixed_pose(
+        skeleton: &OgfSkeleton,
+        samples: &[(&Self, usize, f32, f32)],
+    ) -> Result<Vec<XRayMatrix>, FormatError> {
+        let mut layers = Vec::with_capacity(samples.len());
+        for &(library, index, time, weight) in samples {
+            let clip = library.clips.get(index)
+                .ok_or(FormatError::InvalidValue("OMF clip index out of range"))?;
+            let remap = library.map_bones_to_skeleton(skeleton)?;
+            if clip.tracks.len() != remap.len() {
+                return Err(FormatError::InvalidValue("OMF clip track count does not match skeleton bone count"));
+            }
+            layers.push((clip, remap, time, weight));
+        }
+        // MixInterlerp orders blends by descending weight when more than two overlap.
+        if layers.len() > 2 {
+            layers.sort_by(|a, b| b.3.total_cmp(&a.3));
+        }
+        let mut keys = vec![BoneKeyframe::IDENTITY; skeleton.bones.len()];
+        let mut total = 0.0;
+        for (clip, remap, time, weight) in layers {
+            if weight <= 0.0 {
+                continue;
+            }
+            let first = total == 0.0;
+            total += weight;
+            for (track, bone) in clip.tracks.iter().zip(remap) {
+                let key = &mut keys[usize::from(bone)];
+                let sample = track.sample_at_time(time);
+                *key = if first { sample } else { BoneKeyframe::blend(*key, sample, weight / total) };
+            }
+        }
+        let local: Vec<_> = keys.into_iter().map(BoneKeyframe::to_matrix).collect();
+        accumulate_world_pose(skeleton, &local)
+    }
 }
 
 fn accumulate_world_pose(

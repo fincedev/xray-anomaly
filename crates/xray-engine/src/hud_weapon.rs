@@ -31,7 +31,7 @@ use xray_formats::ogf::{
     matrix_set_hpb, vector_generate_orthonormal_basis,
     BonePoseMatrices, OgfModel, OgfSkeleton, OgfTextureLink, XRayMatrix,
 };
-use xray_formats::omf::OmfMotions;
+use xray_formats::omf::{AnimationBlend, BlendCurvature, MAX_BLENDED_PER_CHANNEL, OmfMotions};
 use xray_formats::particles::{
     project_static_wallmark_on_cform, StaticWallmarkConfig, StaticWallmarkRecord, WallmarkVertex,
 };
@@ -134,8 +134,13 @@ fn sample_hud_pose(
     item: bool,
 ) -> Option<BonePalette> {
     let skeleton = asset.model.skeleton.as_ref()?;
+    let pose = motions.evaluate_skeleton_pose(skeleton, index, time).ok()?;
+    hud_palette(asset, pose, item)
+}
+
+fn hud_palette(asset: &CachedHudOgfAsset, mut pose: Vec<XRayMatrix>, item: bool) -> Option<BonePalette> {
+    let skeleton = asset.model.skeleton.as_ref()?;
     let bind_poses = asset.bind_poses.as_ref()?;
-    let mut pose = motions.evaluate_skeleton_pose(skeleton, index, time).ok()?;
     if item {
         // player_hud forces the animated item root to identity before updating its child bones.
         let root_inverse = matrix_invert_43(pose.get(skeleton.root_bone? as usize)?)?;
@@ -160,14 +165,105 @@ enum HudLocomotion {
     Sprint,
 }
 
-const LOCOMOTION_ALIASES: [&str; 6] = [
+const LOCOMOTION_ALIASES: [&str; 8] = [
+    "anm_idle", "anm_idle_aim",
     "anm_idle_moving", "anm_idle_moving_crouch", "anm_idle_sprint",
     "anm_idle_moving_empty", "anm_idle_moving_crouch_empty", "anm_idle_sprint_empty",
 ];
 
+#[derive(Clone)]
 struct HudMovementMotion {
     library: Arc<OmfMotions>,
     index: usize,
+}
+
+struct HudCycle {
+    motion: HudMovementMotion,
+    blend: AnimationBlend,
+}
+
+#[derive(Default)]
+struct HudCyclePlayer {
+    path: String,
+    cycles: Vec<HudCycle>,
+}
+
+impl HudCyclePlayer {
+    fn step(&mut self, path: String, motion: Option<(HudMovementMotion, f32, bool)>, dt: f32) {
+        if self.path != path {
+            self.cycles.clear();
+            self.path = path;
+        }
+        let Some((motion, alias_speed, moving)) = motion else {
+            self.cycles.clear();
+            return;
+        };
+        let clip = &motion.library.clips[motion.index];
+        let def = motion.library.defs.iter().find(|def| def.name == clip.name);
+        // Keep the existing cached standing pose as the idle target.
+        let speed = if moving { def.map_or(1.0, |def| def.quantized_speed()) * alias_speed } else { 0.0 };
+        let same = self.cycles.last().is_some_and(|cycle| {
+            Arc::ptr_eq(&cycle.motion.library, &motion.library)
+                && cycle.motion.index == motion.index && cycle.blend.speed == speed
+        });
+        if !same {
+            const DEFAULT_BLEND_RATE: f32 = 5.0;
+            let incoming_rate = def.map_or(DEFAULT_BLEND_RATE, |def| def.effective_accrue());
+            let outgoing_rate = def.map_or(DEFAULT_BLEND_RATE, |def| def.effective_falloff());
+            if self.cycles.len() == MAX_BLENDED_PER_CHANNEL {
+                // A long sequence of rapid input changes must stay within the native blend limit.
+                let weakest = self.cycles.iter().enumerate()
+                    .min_by(|(_, a), (_, b)| a.blend.blend_amount.total_cmp(&b.blend.blend_amount))
+                    .map_or(0, |(index, _)| index);
+                self.cycles.remove(weakest);
+            }
+            for cycle in &mut self.cycles {
+                cycle.blend.curvature = BlendCurvature::Falloff;
+                cycle.blend.blend_falloff = if outgoing_rate > 0.0 { outgoing_rate } else { DEFAULT_BLEND_RATE };
+            }
+            self.cycles.push(HudCycle {
+                blend: AnimationBlend {
+                    blend_amount: if self.cycles.is_empty() { 1.0 } else { 0.00001 },
+                    time_total: clip.duration_seconds(),
+                    curvature: BlendCurvature::Accrue,
+                    blend_accrue: if incoming_rate > 0.0 { incoming_rate } else { DEFAULT_BLEND_RATE },
+                    blend_power: 1.0,
+                    speed,
+                    playing: true,
+                    ..AnimationBlend::default()
+                },
+                motion,
+            });
+        }
+        self.cycles.retain_mut(|cycle| !cycle.blend.update(dt.min(0.066)).0);
+    }
+
+    fn pose(&self, asset: &CachedHudOgfAsset, path: &str, item: bool) -> Option<(&str, BonePalette)> {
+        let latest = self.cycles.last()?;
+        if self.path != path || (self.cycles.len() == 1 && latest.blend.speed == 0.0) {
+            return None;
+        }
+        let name = &latest.motion.library.clips[latest.motion.index].name;
+        if self.cycles.len() == 1 {
+            return Some((name, sample_hud_pose(
+                asset, &latest.motion.library, latest.motion.index, latest.blend.time_current, item,
+            )?));
+        }
+        let skeleton = asset.model.skeleton.as_ref()?;
+        let samples: Vec<_> = self.cycles.iter().map(|cycle| (
+            cycle.motion.library.as_ref(), cycle.motion.index, cycle.blend.time_current, cycle.blend.blend_amount,
+        )).collect();
+        let pose = OmfMotions::evaluate_mixed_pose(skeleton, &samples).ok()?;
+        Some((name, hud_palette(asset, pose, item)?))
+    }
+
+    fn movement_weight(&self) -> f32 {
+        let (moving, total) = self.cycles.iter().fold((0.0, 0.0), |(moving, total), cycle| {
+            let weight = cycle.blend.blend_amount;
+            (moving + if cycle.blend.speed > 0.0 { weight } else { 0.0 }, total + weight)
+        });
+        moving / total.max(f32::EPSILON)
+    }
 }
 
 impl HudShowMotion {
@@ -602,7 +698,8 @@ pub struct HudWeaponController {
     idle_poses: BTreeMap<(String, String, bool), Option<BonePalette>>,
     movement_motions: BTreeMap<String, BTreeMap<String, Option<HudMovementMotion>>>,
     locomotion: HudLocomotion,
-    locomotion_time: f32,
+    accelerated: bool,
+    locomotion_players: [HudCyclePlayer; 3],
     head_bobbing: HeadBobbing,
     backpack: Option<BackpackSequence>,
     backpack_assets: Option<(i32, Option<Arc<BackpackAssets>>)>,
@@ -646,7 +743,8 @@ impl Default for HudWeaponController {
             idle_poses: BTreeMap::new(),
             movement_motions: BTreeMap::new(),
             locomotion: HudLocomotion::Still,
-            locomotion_time: 0.0,
+            accelerated: true,
+            locomotion_players: Default::default(),
             head_bobbing: HeadBobbing::default(),
             backpack: None,
             backpack_assets: None,
@@ -931,16 +1029,14 @@ impl HudWeaponController {
     }
 
     fn ensure_idle_poses(&mut self, vfs: &VirtualFileSystem, path: &str, item: bool) {
+        self.ensure_movement_motions(vfs, path, item);
         for alias in ["anm_idle", "anm_idle_aim"] {
             let Some(key) = self.idle_pose_key(path, alias, item) else { continue };
             if !self.idle_poses.contains_key(&key) {
                 let pose = self.cached_ogf(path).and_then(|asset| {
-                    let skeleton = asset.model.skeleton.as_ref()?;
-                    let (motions, index) = load_hud_motion(vfs, skeleton, &key.0, &key.1)
-                        .or_else(|| if item && key.1 != "idle" {
-                            load_hud_motion(vfs, skeleton, &key.0, "idle")
-                        } else { None })?;
-                    sample_hud_pose(asset, &motions, index, 0.0, item)
+                    let motion = self.cached_motion(&key.0, &key.1)
+                        .or_else(|| if item { self.cached_motion(&key.0, "idle") } else { None })?;
+                    sample_hud_pose(asset, &motion.library, motion.index, 0.0, item)
                 });
                 self.idle_poses.insert(key, pose);
             }
@@ -973,8 +1069,9 @@ impl HudWeaponController {
         let Ok(path) = normalize_virtual_path(path) else { return };
         let cached = self.movement_motions.get(&path);
         let mut missing: BTreeMap<_, _> = LOCOMOTION_ALIASES.iter()
-            .filter_map(|alias| {
-                let (clip, _) = self.movement_clip(alias, item)?;
+            .filter_map(|alias| self.movement_clip(alias, item).map(|(clip, _)| clip))
+            .chain(item.then_some("idle"))
+            .filter_map(|clip| {
                 let clip = clip.to_ascii_lowercase();
                 (!cached.is_some_and(|clips| clips.contains_key(&clip))).then_some((clip, None))
             })
@@ -1011,7 +1108,7 @@ impl HudWeaponController {
         let empty = self.active_weapon().ammo_in_clip == 0;
         let (normal, empty_alias, speed) = match self.locomotion {
             HudLocomotion::Still => return None,
-            HudLocomotion::Walk => ("anm_idle_moving", "anm_idle_moving_empty", 0.75),
+            HudLocomotion::Walk => ("anm_idle_moving", "anm_idle_moving_empty", if self.accelerated { 1.0 } else { 0.75 }),
             HudLocomotion::Sprint => ("anm_idle_sprint", "anm_idle_sprint_empty", 1.0),
             HudLocomotion::Crouch => ("anm_idle_moving_crouch", "anm_idle_moving_crouch_empty", 1.0),
         };
@@ -1028,19 +1125,23 @@ impl HudWeaponController {
         }
     }
 
-    fn movement_pose(&self, path: &str, item: bool, (alias, speed): (&str, f32)) -> Option<(&str, BonePalette)> {
-        let (clip, alias_speed) = self.movement_clip(alias, item)?;
+    fn cached_motion(&self, path: &str, clip: &str) -> Option<&HudMovementMotion> {
         let clips = self.movement_motions.get(&normalize_virtual_path(path).ok()?)?;
-        let motion = clips.get(&clip.to_ascii_lowercase())?.as_ref()?;
-        let clip = &motion.library.clips[motion.index];
-        let speed = motion.library.defs.iter().find(|definition| definition.name == clip.name)
-            .map_or(1.0, |definition| definition.speed) * speed * alias_speed;
-        let duration = clip.duration_seconds();
-        if duration <= 0.0 || speed <= 0.0 || !speed.is_finite() {
-            return None;
-        }
-        let time = (self.locomotion_time * speed) % duration;
-        Some((&clip.name, sample_hud_pose(self.cached_ogf(path)?, &motion.library, motion.index, time, item)?))
+        clips.get(&clip.to_ascii_lowercase())?.as_ref()
+    }
+
+    fn desired_cycle(&self, path: &str, item: bool) -> Option<(HudMovementMotion, f32, bool)> {
+        let probe = |alias, speed, moving| {
+            let (clip, multiplier) = self.movement_clip(alias, item)?;
+            let cached = self.cached_motion(path, clip).or_else(|| {
+                if item { self.cached_motion(path, "idle") } else { None }
+            })?;
+            let actual = &cached.library.clips[cached.index].name;
+            Some((cached.clone(), speed * multiplier, moving && actual.eq_ignore_ascii_case(clip)))
+        };
+        self.movement_alias().and_then(|(alias, speed)| probe(alias, speed, true))
+            .or_else(|| if self.aim_requested { probe("anm_idle_aim", 1.0, false) } else { None })
+            .or_else(|| probe("anm_idle", 1.0, false))
     }
 
     pub(crate) fn set_head_bob_factor(&mut self, value: f32) {
@@ -1049,28 +1150,30 @@ impl HudWeaponController {
 
     pub(crate) fn reset_locomotion(&mut self) {
         self.locomotion = HudLocomotion::Still;
-        self.locomotion_time = 0.0;
+        self.locomotion_players = Default::default();
         self.head_bobbing.reset();
     }
 
-    pub(crate) fn step_locomotion(&mut self, dt: f32, moving: bool, crouching: bool, sprinting: bool) {
-        let sprinting = sprinting && !self.aim_requested;
-        let next = if !moving {
+    pub(crate) fn step_locomotion(&mut self, dt: f32, moving: bool, crouching: bool, sprinting: bool, vitals: [f32; 2]) {
+        let limping = self.head_bobbing.update_limp(vitals);
+        self.accelerated = !limping && (!self.aim_requested || crouching);
+        self.locomotion = if !moving {
             HudLocomotion::Still
         } else if crouching {
             HudLocomotion::Crouch
-        } else if sprinting {
+        } else if sprinting && self.accelerated {
             HudLocomotion::Sprint
         } else {
             HudLocomotion::Walk
         };
-        if next != self.locomotion || next == HudLocomotion::Still || self.state != WeaponState::Idle {
-            self.locomotion = next;
-            self.locomotion_time = 0.0;
-        } else {
-            self.locomotion_time += dt;
+        let [right, left] = self.active_hands_ogfs();
+        let item = self.active_weapon_ogf();
+        let split_hands = right != left;
+        for (index, path) in [right, left, item].into_iter().enumerate() {
+            let desired = if index == 1 && !split_hands { None } else { self.desired_cycle(&path, index == 2) };
+            self.locomotion_players[index].step(path, desired, dt);
         }
-        self.head_bobbing.step(dt, moving, sprinting, crouching);
+        self.head_bobbing.step(dt, moving, self.accelerated, limping, crouching);
     }
 
     pub(crate) fn movement_camera(&self, camera: &FirstPersonCamera) -> Option<FirstPersonCamera> {
@@ -1108,14 +1211,11 @@ impl HudWeaponController {
         let [right, left] = self.active_hands_ogfs();
         let _ = self.ensure_ogf_cached(vfs, &w_path);
         self.ensure_idle_poses(vfs, &w_path, true);
-        self.ensure_movement_motions(vfs, &w_path, true);
         let _ = self.ensure_ogf_cached(vfs, &right);
         self.ensure_idle_poses(vfs, &right, false);
-        self.ensure_movement_motions(vfs, &right, false);
         if left != right {
             let _ = self.ensure_ogf_cached(vfs, &left);
             self.ensure_idle_poses(vfs, &left, false);
-            self.ensure_movement_motions(vfs, &left, false);
         }
     }
 
@@ -1149,7 +1249,9 @@ impl HudWeaponController {
         ]);
 
         let t = self.ads_blend.clamp(0.0, 1.0);
-        let sway_amp = (1.0 - t * 0.78) * 0.004;
+        // The authored cycles supply their own sway. Fade the procedural idle
+        // fallback with the same weights used by the hands.
+        let sway_amp = (1.0 - t * 0.78) * 0.004 * (1.0 - self.locomotion_players[0].movement_weight());
         let sway_x = (self.sway_time_sec * 1.9).sin() * sway_amp;
         let sway_y = (self.sway_time_sec * 3.8).cos() * sway_amp * 0.7;
 
@@ -1548,15 +1650,14 @@ impl HudWeaponController {
         let [right, left] = self.active_hands_ogfs();
         let draw = self.backpack_weapon_draw.as_ref();
         let time = draw.map_or(0.0, |draw| draw.right.duration() - self.state_timer_sec);
-        let movement = draw.is_none().then(|| self.movement_alias()).flatten();
         let right_animated = draw.and_then(|draw| draw.right.pose(self.cached_ogf(&right)?, time, false))
-            .or_else(|| self.movement_pose(&right, false, movement?));
+            .or_else(|| self.locomotion_players[0].pose(self.cached_ogf(&right)?, &right, false));
         let left_animated = (left != right).then(|| {
             draw.and_then(|draw| draw.left.as_ref()?.pose(self.cached_ogf(&left)?, time, false))
-                .or_else(|| self.movement_pose(&left, false, movement?))
+                .or_else(|| self.locomotion_players[1].pose(self.cached_ogf(&left)?, &left, false))
         }).flatten();
         let item_animated = draw.and_then(|draw| draw.item.as_ref()?.pose(self.cached_ogf(&weapon_key)?, time, true))
-            .or_else(|| self.movement_pose(&weapon_key, true, movement?));
+            .or_else(|| self.locomotion_players[2].pose(self.cached_ogf(&weapon_key)?, &weapon_key, true));
         let right_pose = right_animated.as_ref().map(|(clip, pose)| (*clip, pose))
             .or_else(|| self.idle_pose(&right, false));
         let left_pose = if right == left { right_pose } else {
@@ -2991,42 +3092,68 @@ ancor_0 = lead_gun
         assert_eq!(ctrl.idle_pose(hands_path, false).unwrap().0, "custom_idle");
         assert_eq!(ctrl.idle_pose_key(hands_path, "anm_idle_aim", true).unwrap().1, "item_aim");
 
-        use xray_formats::omf::{BoneMotionTrack, BoneTranslationKeys, MotionClip, MotionPartition,
-            MotionPartitionBone, QuantizedRotKey};
+        use xray_formats::omf::{BoneMotionTrack, BoneTranslationKeys, MotionClip, MotionDef,
+            MotionPartition, MotionPartitionBone, QuantizedRotKey};
+        let track = BoneMotionTrack {
+            flags: 0,
+            frame_count: 4,
+            rot_crc32: None,
+            rot_keys: vec![QuantizedRotKey { x: 0, y: 0, z: 0, w: i16::MAX }],
+            translation: BoneTranslationKeys::Quantized8 {
+                crc32: 0,
+                keys: vec![[0; 3], [1, 0, 0], [2, 0, 0], [1, 0, 0]],
+                size_t: [0.03; 3],
+                init_t: [0.0; 3],
+            },
+        };
         let library = Arc::new(OmfMotions {
             sm_params_version: 4,
             partitions: vec![MotionPartition {
                 name: "hands".into(),
                 bones: vec![MotionPartitionBone { name: "lead_gun".into(), motion_bone_index: 0 }],
             }],
-            defs: Vec::new(),
-            clips: vec![MotionClip {
-                name: "custom_walk".into(),
-                frame_count: 2,
-                tracks: vec![BoneMotionTrack {
-                    flags: 0,
-                    frame_count: 2,
-                    rot_crc32: None,
-                    rot_keys: vec![QuantizedRotKey { x: 0, y: 0, z: 0, w: i16::MAX }],
-                    translation: BoneTranslationKeys::Quantized8 {
-                        crc32: 0,
-                        keys: vec![[0; 3], [1, 0, 0]],
-                        size_t: [0.03; 3],
-                        init_t: [0.0; 3],
-                    },
-                }],
+            defs: vec![MotionDef {
+                name: "custom_idle".into(), bone_or_part: 0, motion: 1,
+                speed: 1.0, power: 1.0, accrue: 4.0, falloff: 2.0,
+                flags: 0, marks: Vec::new(),
             }],
+            clips: vec![
+                MotionClip { name: "custom_walk".into(), frame_count: 4, tracks: vec![track.clone()] },
+                MotionClip {
+                    name: "custom_idle".into(), frame_count: 4,
+                    tracks: vec![BoneMotionTrack {
+                        translation: BoneTranslationKeys::Static { init_t: [0.5, 0.0, 0.0] },
+                        ..track
+                    }],
+                },
+            ],
         });
-        ctrl.movement_motions.entry(hands_path.into()).or_default()
-            .insert("custom_walk".into(), Some(HudMovementMotion { library, index: 0 }));
-        ctrl.step_locomotion(0.05, true, false, false);
+        let motions = ctrl.movement_motions.entry(hands_path.into()).or_default();
+        motions.insert("custom_walk".into(), Some(HudMovementMotion { library: Arc::clone(&library), index: 0 }));
+        motions.insert("custom_idle".into(), Some(HudMovementMotion { library, index: 1 }));
+        ctrl.step_locomotion(0.025, true, false, false, [1.0; 2]);
         let start = ctrl.collect_hud_draw_parts(&camera, Some(&vfs));
-        ctrl.step_locomotion(0.05, true, false, false);
+        ctrl.step_locomotion(0.025, true, false, false, [1.0; 2]);
         let next = ctrl.collect_hud_draw_parts(&camera, Some(&vfs));
         assert!(next.iter().any(|part| part.transient && part.key.starts_with(hands_path)));
         assert!((next[0].world_transform[3][0] - start[0].world_transform[3][0]).abs() > 0.01);
         assert!(ctrl.movement_camera(&camera).unwrap().position[1] > camera.position[1]);
-        ctrl.step_locomotion(0.2, false, false, false);
+        ctrl.step_locomotion(0.0, false, false, false, [1.0; 2]);
+        let released = ctrl.collect_hud_draw_parts(&camera, Some(&vfs));
+        assert!((released[0].world_transform[3][0] - next[0].world_transform[3][0]).abs() < 0.0001);
+        ctrl.step_locomotion(0.05, false, false, false, [1.0; 2]);
+        let cycles = &ctrl.locomotion_players[0].cycles;
+        assert!((cycles[0].blend.blend_amount - 0.85).abs() < 0.001);
+        assert!((cycles[1].blend.blend_amount - 0.3).abs() < 0.001);
+        let blending = ctrl.collect_hud_draw_parts(&camera, Some(&vfs));
+        assert!(blending.iter().any(|part| part.transient));
+        assert!(blending[0].world_transform[3][0] > released[0].world_transform[3][0]);
+        for _ in 0..6 {
+            ctrl.step_locomotion(0.05, false, false, false, [1.0; 2]);
+        }
+        let settled = ctrl.collect_hud_draw_parts(&camera, Some(&vfs));
+        assert!(settled.iter().all(|part| !part.transient));
+        assert!((settled[0].world_transform[3][0] - item[3][0]).abs() < 0.0001);
         assert!(ctrl.movement_alias().is_none() && ctrl.movement_camera(&camera).is_none());
 
         ctrl.aim_requested = true;

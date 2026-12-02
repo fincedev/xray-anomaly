@@ -1184,7 +1184,10 @@ impl EngineRuntime {
         );
         let moving_on_ground = moving_intent && self.physics.grounded
             && self.physics.velocity[0].hypot(self.physics.velocity[2]) > 0.01;
-        self.hud_weapon.step_locomotion(dt, moving_on_ground, self.physics.crouching, sprinting);
+        self.hud_weapon.step_locomotion(
+            dt, moving_on_ground, self.physics.crouching, sprinting,
+            [self.inventory.actor_stats.health, self.inventory.actor_stats.stamina],
+        );
 
         let vw = self.window.width();
         let vh = self.window.height();
