@@ -127,6 +127,7 @@ pub struct EngineRuntime {
     pause_menu: PauseMenu,
     backpack_animations: bool,
     visibility_scale: f32,
+    camera_eye_height: f32,
 }
 
 impl EngineRuntime {
@@ -154,6 +155,7 @@ impl EngineRuntime {
         let camera = FirstPersonCamera::new(window.width(), window.height());
         let mut physics = StalkerController::default();
         physics.sync_from_eye(camera.position);
+        let camera_eye_height = physics.active_eye_height();
 
         let (renderer, render_bridge) = if init_renderer {
             let mut r = Dx12Renderer::new(1)?;
@@ -194,6 +196,7 @@ impl EngineRuntime {
             pause_menu: PauseMenu::default(),
             backpack_animations: true,
             visibility_scale: 1.0,
+            camera_eye_height,
         })
     }
 
@@ -424,17 +427,27 @@ impl EngineRuntime {
         self.world = Some(world);
     }
 
+    fn update_actor_camera(&mut self, dt: f32) {
+        // CActor::cam_Update interpolates eye height separately from the active collision box.
+        let target = self.physics.active_eye_height();
+        self.camera_eye_height += (target - self.camera_eye_height) * (4.0 * dt).min(1.0);
+        let [x, y, z] = self.physics.feet_position;
+        self.camera.position = [x, y + self.camera_eye_height, z];
+    }
+
     fn apply_travel_rejection(&mut self) {
         if let Some((feet, angles)) = self.level_transition.take_reject_position() {
             self.physics.feet_position = feet;
             self.physics.velocity = [0.0; 3];
-            self.camera.position = self.physics.eye_position();
+            self.update_actor_camera(0.0);
             if let Some([pitch, yaw]) = angles {
                 self.camera.pitch = pitch;
                 self.camera.yaw = yaw;
             }
             if let Some(alife) = self.alife.as_mut() {
-                alife.set_host_camera_transform(self.camera.position, self.camera.yaw, self.camera.pitch, [0.0; 3]);
+                alife.set_host_camera_transform(
+                    self.physics.eye_position(), self.camera.yaw, self.camera.pitch, [0.0; 3],
+                );
             }
         }
     }
@@ -528,6 +541,7 @@ impl EngineRuntime {
         self.camera.pitch = angles[0];
         self.camera.yaw = angles[1];
         self.physics.sync_from_eye(self.camera.position);
+        self.camera_eye_height = self.physics.active_eye_height();
 
         if let Some(world) = &self.world
             && let Some(cform) = &world.cform
@@ -886,6 +900,7 @@ impl EngineRuntime {
                 }
             }
             if step_out.completed {
+                self.camera_eye_height = self.physics.active_eye_height();
                 if let Some(mgr) = self.alife.as_ref() {
                     self.hud.health = mgr.actor_stats.health.clamp(0.0, 1.0);
                     self.hud.stamina = mgr.actor_stats.stamina.clamp(0.0, 1.0);
@@ -1040,7 +1055,7 @@ impl EngineRuntime {
         // 5. Fixed-timestep simulation steps (capsule physics, footsteps, ALife, network sync)
         let fixed_dt = self.config.fixed_dt;
         let physics = &mut self.physics;
-        let camera = &mut self.camera;
+        let camera = &self.camera;
         let net = &mut self.network;
         let alife = &mut self.alife;
         let hud = &mut self.hud;
@@ -1056,8 +1071,6 @@ impl EngineRuntime {
                 f_dt,
                 cform_bvh.as_ref(),
             );
-            camera.position = physics.eye_position();
-
             let horiz_speed = physics.velocity[0].hypot(physics.velocity[2]);
             audio.step_footsteps(
                 f_dt,
@@ -1084,7 +1097,7 @@ impl EngineRuntime {
             }
             if let Some(mgr) = alife.as_mut() {
                 mgr.set_host_camera_transform(
-                    camera.position,
+                    physics.eye_position(),
                     camera.yaw,
                     camera.pitch,
                     physics.velocity,
@@ -1100,6 +1113,7 @@ impl EngineRuntime {
                 }
             }
         });
+        self.update_actor_camera(dt);
 
         // Sync any pending weapon loadout edits from Inventory into HudWeaponController
         if self.inventory.hud_sync_dirty {
@@ -1260,10 +1274,10 @@ impl EngineRuntime {
         self.hud.show_crosshair =
             !ui_open_after && !backpack_transition && self.hud_weapon.state != WeaponState::Aiming;
 
-        // Keep host ALife actor orientation & 3D audio listener synced every frame
+        // Keep actor state and the 3D listener synced to their respective positions.
         if let Some(mgr) = &mut self.alife {
             mgr.set_host_camera_transform(
-                self.camera.position,
+                self.physics.eye_position(),
                 self.camera.yaw,
                 self.camera.pitch,
                 self.physics.velocity,

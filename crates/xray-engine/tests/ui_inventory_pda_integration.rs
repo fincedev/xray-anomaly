@@ -124,6 +124,30 @@ fn escape_pauses_the_level_and_options_apply_only_when_accepted() {
 }
 
 #[test]
+fn manual_crouch_blends_the_camera_in_both_directions() {
+    let mut runtime = EngineRuntime::new(EngineConfig {
+        window: WindowConfig { visible: false, ..Default::default() },
+        ..Default::default()
+    }, false).unwrap();
+    let feet = runtime.physics.feet_position;
+    for (event, crouching) in [
+        (WindowEvent::KeyDown { vk: EngineInput::VK_CONTROL }, true),
+        (WindowEvent::KeyUp { vk: EngineInput::VK_CONTROL }, false),
+    ] {
+        let previous = runtime.camera.position[1];
+        runtime.window.push_synthetic_event(event);
+        runtime.timer.simulate_elapsed(0.05);
+        assert!(runtime.step_frame().unwrap());
+        assert_eq!(runtime.physics.feet_position, feet);
+        assert_eq!(runtime.physics.crouching, crouching);
+        let target = runtime.physics.eye_position()[1];
+        let expected = previous + (target - previous) * 4.0 * runtime.timer.delta_time();
+        assert!((runtime.camera.position[1] - expected).abs() < 1e-5);
+        assert!((runtime.camera.position[1] - target).abs() > 0.01);
+    }
+}
+
+#[test]
 fn backpack_sequence_delays_inventory_and_blocks_other_actions_until_recovered() {
     let dir = make_temp_dir("backpack");
     let config = dir.0.join("configs/items/items");
@@ -150,9 +174,13 @@ fn backpack_sequence_delays_inventory_and_blocks_other_actions_until_recovered()
         step(runtime);
     };
 
+    let standing_eye = runtime.physics.eye_position()[1];
     press(&mut runtime, EngineInput::VK_TAB);
     assert!(!runtime.inventory.open);
     assert!(runtime.physics.crouching);
+    let crouching_eye = runtime.physics.eye_position()[1];
+    assert!(runtime.camera.position[1] < standing_eye);
+    assert!(runtime.camera.position[1] > crouching_eye);
     press(&mut runtime, EngineInput::VK_KEY_P);
     assert!(!runtime.pda.open);
     press(&mut runtime, EngineInput::VK_ESCAPE);
@@ -171,10 +199,13 @@ fn backpack_sequence_delays_inventory_and_blocks_other_actions_until_recovered()
     assert!(runtime.inventory.open);
     assert!(!runtime.input.is_cursor_locked());
     assert!(runtime.physics.crouching);
+    let open_eye = runtime.camera.position[1];
 
     press(&mut runtime, EngineInput::VK_TAB);
     assert!(!runtime.inventory.open);
     assert!(!runtime.physics.crouching);
+    assert!(runtime.camera.position[1] > open_eye);
+    assert!(runtime.camera.position[1] < standing_eye);
     press(&mut runtime, EngineInput::VK_TAB);
     assert!(!runtime.inventory.open);
     for _ in 0..11 {
