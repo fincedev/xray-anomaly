@@ -7,13 +7,84 @@ use std::f32::consts::FRAC_PI_2;
 use xray_formats::camera::{
     matrix_build_camera_dir, matrix_build_projection, Dx12CameraConstants,
 };
-use xray_formats::ogf::{matrix_invert_43, matrix_mul_43, XRayMatrix};
+use xray_formats::ogf::{matrix_invert_43, matrix_mul_43, matrix_set_hpb, XRayMatrix};
 use xray_render_dx12::CameraConstants;
 
 pub const PITCH_LIMIT: f32 = FRAC_PI_2 - 0.01; // ~89.4 degrees
 pub const DEFAULT_FOV_DEG: f32 = 67.5;
 pub const DEFAULT_NEAR_Z: f32 = 0.1;
 pub const DEFAULT_FAR_Z: f32 = 1000.0;
+
+/// Monolith's first-person bobbing effector. The animation is applied to a
+/// render camera copy so locomotion, saved aim and hitscan use the actor camera.
+#[derive(Debug)]
+pub(crate) struct HeadBobbing {
+    walk: [f32; 2],
+    run: [f32; 2],
+    time: f32,
+    weight: f32,
+    pub(crate) factor: f32,
+    angle: [f32; 2],
+}
+
+impl Default for HeadBobbing {
+    fn default() -> Self {
+        Self {
+            walk: [0.005, 6.26],
+            run: [0.0075, 6.74],
+            time: 0.0,
+            weight: 0.0,
+            factor: 1.0,
+            angle: [0.0; 2],
+        }
+    }
+}
+
+impl HeadBobbing {
+    pub(crate) fn reset(&mut self) {
+        self.time = 0.0;
+        self.weight = 0.0;
+        self.angle = [0.0; 2];
+    }
+
+    pub(crate) fn configure(&mut self, settings: &xray_core::ltx_loader::OwnedLtxDocument) {
+        let [walk_amplitude, walk_speed] = &mut self.walk;
+        let [run_amplitude, run_speed] = &mut self.run;
+        for (key, value) in [
+            ("walk_amplitude", walk_amplitude),
+            ("walk_speed", walk_speed),
+            ("run_amplitude", run_amplitude),
+            ("run_speed", run_speed),
+        ] {
+            if let Some(setting) = settings.read_str("bobbing_effector", key)
+                .and_then(|text| text.parse::<f32>().ok())
+                .filter(|setting| setting.is_finite() && *setting >= 0.0)
+            {
+                *value = setting;
+            }
+        }
+    }
+
+    pub(crate) fn step(&mut self, dt: f32, moving: bool, sprinting: bool, crouching: bool) {
+        self.time += dt;
+        self.weight = (self.weight + if moving { 5.0 * dt } else { -5.0 * dt }).clamp(0.0, 1.0);
+        let [amplitude, speed] = if sprinting { self.run } else { self.walk };
+        let crouch = if crouching { 0.75 } else { 1.0 };
+        let amplitude = amplitude * crouch * self.weight * self.factor;
+        let (sin, cos) = (self.time * speed * crouch).sin_cos();
+        self.angle = [cos * amplitude, sin.abs() * amplitude];
+    }
+
+    pub(crate) fn apply(&self, camera: &FirstPersonCamera) -> Option<FirstPersonCamera> {
+        let [roll, rise] = self.angle;
+        if roll == 0.0 && rise == 0.0 {
+            return None;
+        }
+        let mut camera = camera.with_render_offset(&matrix_set_hpb(roll, rise, roll));
+        camera.position[1] += rise;
+        Some(camera)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct FirstPersonCamera {

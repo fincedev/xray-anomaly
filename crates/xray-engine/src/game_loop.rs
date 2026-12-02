@@ -217,7 +217,7 @@ impl EngineRuntime {
             }
             for line in profile.lines() {
                 let mut args = line.split_whitespace();
-                let (Some(command @ ("fov" | "hud_fov" | "rs_vis_distance")), Some(value)) =
+                let (Some(command @ ("fov" | "hud_fov" | "rs_vis_distance" | "head_bob_factor")), Some(value)) =
                     (args.next(), args.next())
                 else {
                     continue;
@@ -233,6 +233,9 @@ impl EngineRuntime {
                     }
                     "rs_vis_distance" if (0.4..=1.5).contains(&value) => {
                         self.visibility_scale = value;
+                    }
+                    "head_bob_factor" if (0.0..=2.0).contains(&value) => {
+                        self.hud_weapon.set_head_bob_factor(value);
                     }
                     _ => {}
                 }
@@ -440,6 +443,7 @@ impl EngineRuntime {
     }
 
     fn set_world(&mut self, mut world: LoadedWorld) {
+        self.hud_weapon.reset_locomotion();
         if let Some(alife) = &self.alife {
             world.weather.apply_scop_weather(&alife.weather_snapshot);
         }
@@ -479,7 +483,8 @@ impl EngineRuntime {
     fn render_world_frame(&mut self, dt: f32) -> Result<(), Box<dyn std::error::Error>> {
         if let (Some(r), Some(rb)) = (&mut self.renderer, &mut self.render_bridge) {
             let animated_camera = self.hud_weapon.backpack_camera_offset()
-                .map(|offset| self.camera.with_render_offset(&offset));
+                .map(|offset| self.camera.with_render_offset(&offset))
+                .or_else(|| self.hud_weapon.movement_camera(&self.camera));
             rb.queue_ui_cursor((!self.input.is_cursor_locked() && !self.level_transition.is_loading())
                 .then(|| self.input.mouse_position()));
             r.begin_frame()?;
@@ -744,6 +749,9 @@ impl EngineRuntime {
 
         self.present_loading(vfs, loading, LoadStage::Upload)?;
         self.sync_world_to_gpu(Some(vfs))?;
+        if self.renderer.is_some() {
+            self.hud_weapon.ensure_active_ogfs_loaded(vfs);
+        }
         Ok(())
     }
 
@@ -1174,6 +1182,9 @@ impl EngineRuntime {
             self.alife.as_mut(),
             Some(&mut self.audio),
         );
+        let moving_on_ground = moving_intent && self.physics.grounded
+            && self.physics.velocity[0].hypot(self.physics.velocity[2]) > 0.01;
+        self.hud_weapon.step_locomotion(dt, moving_on_ground, self.physics.crouching, sprinting);
 
         let vw = self.window.width();
         let vh = self.window.height();
