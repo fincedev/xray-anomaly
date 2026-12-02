@@ -164,6 +164,15 @@ impl ShaderCompiler {
             .map_err(|e| ShaderError::IoError(format!("Failed to write temp HLSL: {}", e)))?;
 
         let mut cmd = Command::new(&self.dxc_path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            // The release launcher has no console. DXC still needs to start
+            // as a background compiler with its diagnostics captured by output().
+            cmd.creation_flags(CREATE_NO_WINDOW.0);
+        }
         cmd.arg("-T")
             .arg(req.target.profile_str())
             .arg("-E")
@@ -188,7 +197,7 @@ impl ShaderCompiler {
         if !output.status.success() {
             let err_text = String::from_utf8_lossy(&output.stderr);
             let out_text = String::from_utf8_lossy(&output.stdout);
-            let combined = format!("{}\n{}", err_text, out_text);
+            let combined = format!("{}\n{}\n{}", output.status, err_text, out_text);
             let _ = std::fs::remove_file(&out_file);
             return Err(ShaderError::CompilationFailed(combined.trim().to_string()));
         }
