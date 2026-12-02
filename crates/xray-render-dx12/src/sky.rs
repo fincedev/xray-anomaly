@@ -79,6 +79,7 @@ fn sky_shader_source() -> String {
 pub struct SkyRenderer {
     pub root: ID3D12RootSignature,
     pub pso: ID3D12PipelineState,
+    scene_pso: ID3D12PipelineState,
 }
 
 impl SkyRenderer {
@@ -282,11 +283,13 @@ impl SkyRenderer {
                 }
             }
         };
+        desc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let scene_pso = unsafe { device.CreateGraphicsPipelineState(&desc) };
         unsafe {
             ManuallyDrop::drop(&mut desc.pRootSignature);
         }
 
-        Ok(Self { root, pso })
+        Ok(Self { root, pso, scene_pso: scene_pso? })
     }
 
     /// Record a draw call rendering the infinite skybox
@@ -302,7 +305,7 @@ impl SkyRenderer {
         height: u32,
     ) {
         unsafe {
-            cmd.SetPipelineState(&self.pso);
+            cmd.SetPipelineState(if push.padding[0] > 0.0 { &self.scene_pso } else { &self.pso });
             cmd.SetGraphicsRootSignature(&self.root);
             cmd.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
             cmd.SetGraphicsRootConstantBufferView(0, camera_gpu_va);

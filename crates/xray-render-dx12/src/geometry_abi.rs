@@ -18,6 +18,16 @@ pub struct XRayVertex {
     pub tangent: [f32; 3],
 }
 
+/// Static level vertex with Monolith's baked lightmap coordinates and vertex lighting.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LevelVertex {
+    pub vertex: XRayVertex,
+    pub lightmap_uv: [f32; 2],
+    pub hemisphere: f32,
+    pub color: u32,
+}
+
 /// Viewmodel vertex with the full skinned OGF tangent frame.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]

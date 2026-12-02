@@ -219,6 +219,7 @@ impl SkinnedVertex {
             specular: 0,
             uv0: self.uv,
             uv1: [0.0, 0.0],
+            hemisphere: 1.0,
         }
     }
 }

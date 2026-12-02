@@ -81,6 +81,11 @@ float4 ps_main(SkyVSOutput input) : SV_Target0
 
     float4 blended = lerp(color0, color1, saturate(blend_factor)) * sky_color;
 
+    // Monolith sky2.vs prescales sky radiance by 1.7 before the shared exposure
+    // and sky2.ps applies the same white point as the scene's low buffer.
+    if (sky_padding.x > 0.0)
+        return float4(blended.rgb * 1.7, 1.0);
+
     // Atmospheric sun glow / phase flare
     if (sun_color.a > 0.0)
     {

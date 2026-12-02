@@ -53,9 +53,9 @@ use xray_formats::weather::MixedEnvironment;
 use xray_formats::xml_ui::UiTextureAtlasMap;
 use xray_render_dx12::bindless::DescriptorIndex;
 use xray_render_dx12::clouds::{CloudSimulation, CloudsPushConstants};
-use xray_render_dx12::deferred::{GBufferSurface, GpuLightParams};
+use xray_render_dx12::deferred::{GBufferSurface, GpuLightParams, LevelForwardDraw, LevelForwardLighting};
 use xray_render_dx12::details::{DetailManager, DetailPushConstants, GpuDetailBatch, GpuDetailInstance, GpuDetailMesh};
-use xray_render_dx12::geometry_abi::{CameraConstants, MeshHandle, XRayVertex};
+use xray_render_dx12::geometry_abi::{CameraConstants, LevelVertex, MeshHandle, XRayVertex};
 use xray_render_dx12::geometry::{HudBlend, StaticMeshRange};
 use xray_render_dx12::lighting::GpuLight;
 use xray_render_dx12::particle::GpuParticleInstance;
@@ -156,9 +156,17 @@ struct GpuWorldMesh {
     normal_tex: DescriptorIndex,
     material_tex: DescriptorIndex,
     surface: GBufferSurface,
+    hemisphere_map: Option<DescriptorIndex>,
+    forward: Option<LevelForwardMaterial>,
     bsphere_center: [f32; 3],
     bsphere_radius: f32,
     is_static_caster: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LevelForwardMaterial {
+    lightmap: Option<DescriptorIndex>,
+    alpha_ref: u8,
 }
 
 struct DetailPrototype {
@@ -335,6 +343,7 @@ pub struct RenderBridge {
     hud_light_config: LightTrackConfig,
     ambient_scale: f32,
     hemisphere_scale: f32,
+    sun_enabled: bool,
     hud_materials: Option<BTreeMap<String, HudMaterial>>,
     proxy_submeshes: Arc<[GpuOgfSubMesh]>,
     ui_font: Option<UiFontResource>,
@@ -398,6 +407,7 @@ impl RenderBridge {
             hud_light_config: LightTrackConfig::default(),
             ambient_scale: 1.0,
             hemisphere_scale: 1.0,
+            sun_enabled: true,
             hud_materials: None,
             proxy_submeshes: Arc::from([GpuOgfSubMesh {
                 mesh_handle: default_cube_mesh,
@@ -482,28 +492,49 @@ impl RenderBridge {
         let shader_library = vfs.and_then(|vfs| load_shaders_xr_from_vfs(vfs).ok());
         let mut world_materials = BTreeMap::new();
         let mut upload_page = |renderer: &mut Dx12Renderer,
-                               vertices: &[XRayVertex],
+                               vertices: &[LevelVertex],
                                indices: &[u16],
                                ranges: &[StaticMeshRange],
                                visuals: &[(&'world LoadedVisualMesh, bool)]| -> WinResult<()> {
             if visuals.is_empty() {
                 return Ok(());
             }
-            let mut handles = renderer.create_static_mesh_page(vertices, indices, ranges)?.into_iter();
+            let mut handles = renderer.create_level_mesh_page(vertices, indices, ranges)?.into_iter();
             for &(visual, has_fastpath) in visuals {
                 let mesh_handle = handles.next().expect("one range per visual");
                 let fastpath_handle = has_fastpath.then(|| handles.next().expect("one range per fastpath"));
 
                 let shader = visual.shader.as_ref();
-                let ((albedo_tex, normal_tex, material_tex), surface) = *world_materials
+                let ((albedo_tex, normal_tex, material_tex), surface, hemisphere_map, forward) = *world_materials
                     .entry(shader.map_or("", |shader| shader.raw.as_str()))
                     .or_insert_with(|| {
                         let spec = shader.zip(shader_library.as_ref())
                             .and_then(|(shader, library)| library.find_blender(&shader.shader))
                             .and_then(R4BlenderSpec::from_blender_shader);
+                        // uber_deffer binds the third texture when it is the baked lightmap.
+                        let hemisphere_map = shader
+                            .and_then(|shader| shader.textures.get(2))
+                            .filter(|stem| stem.starts_with("lmap"))
+                            .and_then(|stem| resolve_level_texture_vpath(vfs?, &world.level_dir, stem))
+                            .and_then(|path| try_load_vfs_texture(renderer, vfs, &path));
+                        let forward = match &spec {
+                            Some(R4BlenderSpec::DefferAref { alpha_blend: true, alpha_ref, lmapped, .. }) => {
+                                let lightmap = if *lmapped {
+                                    shader.and_then(|shader| shader.textures.get(1))
+                                        .and_then(|stem| resolve_level_texture_vpath(vfs?, &world.level_dir, stem))
+                                        .and_then(|path| try_load_vfs_texture(renderer, vfs, &path))
+                                } else {
+                                    None
+                                };
+                                Some(LevelForwardMaterial { lightmap, alpha_ref: (*alpha_ref).clamp(0, 255) as u8 })
+                            }
+                            _ => None,
+                        };
                         (
                             self.resolve_material_textures(renderer, vfs, &visual.texture_links),
                             Self::resolve_world_surface(renderer, vfs, &world.level_dir, spec, &visual.texture_links),
+                            hemisphere_map,
+                            forward,
                         )
                     });
 
@@ -514,9 +545,12 @@ impl RenderBridge {
                     normal_tex,
                     material_tex,
                     surface,
+                    hemisphere_map,
+                    forward,
                     bsphere_center: visual.bsphere.center,
                     bsphere_radius: visual.bsphere.radius,
-                    is_static_caster: !matches!(visual.visual_type, OgfVisualType::Lod),
+                    // CBlender_deffer_aref has no shadow element for alpha blends.
+                    is_static_caster: forward.is_none() && !matches!(visual.visual_type, OgfVisualType::Lod),
                 });
             }
             Ok(())
@@ -532,7 +566,12 @@ impl RenderBridge {
             for mesh in std::iter::once(&visual.mesh).chain(fastpath) {
                 let vertex_start = vertices.len();
                 let index_start = indices.len();
-                vertices.extend(mesh.vertices.iter().map(world_vertex));
+                vertices.extend(mesh.vertices.iter().map(|vertex| LevelVertex {
+                    vertex: world_vertex(vertex),
+                    lightmap_uv: vertex.uv1,
+                    hemisphere: vertex.hemisphere,
+                    color: vertex.diffuse,
+                }));
                 indices.extend_from_slice(&mesh.indices);
                 ranges.push(StaticMeshRange {
                     vertices: vertex_start..vertices.len(),
@@ -1003,6 +1042,7 @@ impl RenderBridge {
         self.geometry_lod = 0.75;
         self.ambient_scale = 1.0;
         self.hemisphere_scale = 1.0;
+        self.sun_enabled = true;
         self.hud_light_config = LightTrackConfig::default();
         let mut tonemap = TonemapParams::default();
         let mut luminance = LuminanceConfig::default();
@@ -1010,6 +1050,10 @@ impl RenderBridge {
         for line in profile.lines() {
             let mut words = line.split_whitespace();
             let (Some(cvar), Some(value)) = (words.next(), words.next()) else { continue };
+            if cvar == "r2_sun" {
+                self.sun_enabled = !matches!(value, "off" | "0");
+                continue;
+            }
             if cvar == "r2_tonemap" {
                 match value {
                     "on" | "1" => luminance.tonemap_enabled = true,
@@ -1228,14 +1272,11 @@ impl RenderBridge {
         Ok(count)
     }
 
-    fn set_hud_environment(
-        &mut self,
+    fn set_environment_cubemaps(
+        &self,
         renderer: &mut Dx12Renderer,
-        world: &LoadedWorld,
         weather: &MixedEnvironment,
-        camera: &FirstPersonCamera,
         vfs: Option<&VirtualFileSystem>,
-        dt: f32,
         light_params: &mut GpuLightParams,
     ) {
         let (a, b) = weather.sky_env_dds_vpaths();
@@ -1244,8 +1285,23 @@ impl RenderBridge {
             renderer.get_texture_by_index(index)?.is_cubemap.then_some(index.0)
         });
         let Some(index) = first.or(second) else { return };
-        light_params.hud_environment_indices = [first.unwrap_or(index), second.unwrap_or(index), u32::MAX, u32::MAX];
+        light_params.environment_indices = [first.unwrap_or(index), second.unwrap_or(index), u32::MAX, u32::MAX];
+        for axis in 0..3 {
+            // R4 phase_combine binds ambient separately from the environment tint.
+            light_params.environment_color[axis] = (2.0 * weather.hemi_color[axis] + 1e-5)
+                * 2.0 * self.hemisphere_scale;
+        }
+        light_params.environment_color[3] = weather.weight;
+    }
 
+    fn set_hud_hemisphere(
+        &mut self,
+        world: &LoadedWorld,
+        weather: &MixedEnvironment,
+        camera: &FirstPersonCamera,
+        dt: f32,
+        light_params: &mut GpuLightParams,
+    ) {
         let tracker = &mut self.hud_light_tracker;
         let config = self.hud_light_config;
         if let Some(collision) = &world.cform {
@@ -1269,13 +1325,9 @@ impl RenderBridge {
         light_params.hud_hemi_positive = hemi.pos_faces;
         light_params.hud_hemi_negative = hemi.neg_faces;
         for axis in 0..3 {
-            // R4 phase_combine binds ambient separately from the environment tint.
-            light_params.hud_environment_color[axis] = (2.0 * weather.hemi_color[axis] + 1e-5)
-                * 2.0 * self.hemisphere_scale;
             light_params.hud_ambient_hemi[axis] =
                 (2.0 * weather.ambient_color[axis]).max(0.001) * self.ambient_scale;
         }
-        light_params.hud_environment_color[3] = weather.weight;
         light_params.hud_ambient_hemi[3] = hemi.material[0];
     }
 
@@ -1316,11 +1368,12 @@ impl RenderBridge {
         const MAX_VIS_DIST: f32 = 280.0;
 
         let env = world.and_then(|w| w.weather.current_env.as_ref());
-        let (sun_dir_to_surface, sun_rgb, ambient_rgb) = extract_lighting_env(env);
+        let (sun_dir_to_surface, weather_sun_rgb, ambient_rgb) = extract_lighting_env(env);
+        let sun_rgb = if self.sun_enabled { weather_sun_rgb } else { [0.0; 3] };
         let sun_pos = std::array::from_fn(|axis| {
             camera.position[axis] - sun_dir_to_surface[axis] * 500.0
         });
-        let sun_plan = build_3split_csm_atlas(
+        let sun_plan = (sun_rgb.iter().any(|&channel| channel > 1e-5)).then(|| build_3split_csm_atlas(
             &self.config.sun_cascades,
             camera.position,
             camera.forward(),
@@ -1332,7 +1385,7 @@ impl RenderBridge {
             CsmAtlasPacking::Row3x1,
             self.config.csm_blend_band,
             self.config.volumetric_shafts,
-        );
+        )).flatten();
         let is_aiming_ads = hud_weapon.as_ref().is_some_and(|hw| hw.state == WeaponState::Aiming);
         let mut hud_draws = hud_weapon.as_deref_mut()
             .and_then(|weapon| self.prepare_hud_draws(renderer, weapon, camera, vfs));
@@ -1361,9 +1414,10 @@ impl RenderBridge {
             vfs,
             inventory,
         )?;
+        let mut forward_draws = Vec::new();
         for mesh in &self.world_meshes {
+            let dist_sq = distance_sq(camera.position, mesh.bsphere_center);
             if mesh.bsphere_radius > 1e-4 {
-                let dist_sq = distance_sq(camera.position, mesh.bsphere_center);
                 if dist_sq > (MAX_VIS_DIST + mesh.bsphere_radius).powi(2)
                     || below_ssa_discard(mesh.bsphere_radius, dist_sq, ssa_discard)
                 {
@@ -1373,13 +1427,23 @@ impl RenderBridge {
                     continue;
                 }
             }
-            renderer.draw_gbuffer_surface(
+            if let Some(material) = mesh.forward {
+                forward_draws.push((dist_sq, LevelForwardDraw {
+                    mesh: mesh.mesh_handle,
+                    albedo: mesh.albedo_tex,
+                    lightmap: material.lightmap,
+                    hemisphere_map: mesh.hemisphere_map,
+                    alpha_ref: material.alpha_ref,
+                }));
+                continue;
+            }
+            renderer.draw_level_gbuffer(
                 mesh.mesh_handle,
-                Some(mesh.albedo_tex),
-                Some(mesh.normal_tex),
-                Some(mesh.material_tex),
-                u32::MAX,
+                mesh.albedo_tex,
+                mesh.normal_tex,
+                mesh.material_tex,
                 mesh.surface,
+                mesh.hemisphere_map,
             )?;
             stats.gbuffer_static_draws += 1;
         }
@@ -1495,7 +1559,12 @@ impl RenderBridge {
                 0.0,
             ],
             sun_color: [sun_rgb[0], sun_rgb[1], sun_rgb[2], 1.0],
-            ambient_color: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], 1.0],
+            ambient_color: [
+                ambient_rgb[0] * self.ambient_scale,
+                ambient_rgb[1] * self.ambient_scale,
+                ambient_rgb[2] * self.ambient_scale,
+                1.0,
+            ],
             fog_color: env.map_or([0.0; 4], |weather| weather.fog_color_rgba()),
             fog_range: env.map_or([0.0; 4], |weather| [weather.fog_near, weather.fog_far, 0.0, 0.0]),
             hud_projection: hud_draws.as_ref().map_or([0.0; 4], |batch| {
@@ -1504,8 +1573,11 @@ impl RenderBridge {
             }),
             ..Default::default()
         };
-        if stats.hud_weapon_draws > 0 && let (Some(world), Some(weather)) = (world, env) {
-            self.set_hud_environment(renderer, world, weather, camera, vfs, dt, &mut light_params);
+        if let Some(weather) = env {
+            self.set_environment_cubemaps(renderer, weather, vfs, &mut light_params);
+            if stats.hud_weapon_draws > 0 && let Some(world) = world {
+                self.set_hud_hemisphere(world, weather, camera, dt, &mut light_params);
+            }
         }
 
         let hdr_srv = renderer.execute_deferred_combine_csm(
@@ -1538,9 +1610,6 @@ impl RenderBridge {
             tonemap_mode: native_tonemap.map_or(self.config.tonemap_mode, |_| MONOLITH_SDR_TONEMAP),
             color_grading_enabled: 0,
         };
-        renderer.draw_postprocess(&post_push)?;
-        stats.postprocess_executed = true;
-
         // ---------------------------------------------------------------------
         // Stage (e): Forward Alpha & Atmospheric Effects (scene depth occlusion)
         // ---------------------------------------------------------------------
@@ -1590,7 +1659,14 @@ impl RenderBridge {
             sky_rotation: env.map_or(0.0, |e| e.sky_rotation),
             ..Default::default()
         };
-        renderer.draw_sky(&sky_push)?;
+        if native_tonemap.is_some() {
+            renderer.draw_scene_sky(&sky_push)?;
+        }
+        renderer.draw_postprocess(&post_push)?;
+        stats.postprocess_executed = true;
+        if native_tonemap.is_none() {
+            renderer.draw_sky(&sky_push)?;
+        }
         stats.sky_drawn = true;
 
         // e.2 Scrolling Clouds Dome
@@ -1647,6 +1723,26 @@ impl RenderBridge {
         };
         renderer.draw_clouds(&clouds_push)?;
         stats.clouds_drawn = true;
+
+        // R4's strict-sorted forward materials blend back-to-front against opaque depth.
+        forward_draws.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+        if !forward_draws.is_empty() {
+            let ambient = env.map_or(ambient_rgb, |weather| weather.ambient_color);
+            let hemi = env.map_or([0.0; 4], |weather| weather.hemi_color);
+            let environment = light_params.environment_indices[0];
+            renderer.draw_level_forward(
+                forward_draws.into_iter().map(|(_, draw)| draw),
+                &LevelForwardLighting {
+                    ambient: [ambient[0], ambient[1], ambient[2], 0.0],
+                    hemi,
+                    sun_color: [weather_sun_rgb[0], weather_sun_rgb[1], weather_sun_rgb[2], 0.0],
+                    sun_direction: light_params.sun_direction,
+                    fog_color: light_params.fog_color,
+                    fog_range: light_params.fog_range,
+                },
+                (environment != u32::MAX).then_some(DescriptorIndex(environment)),
+            )?;
+        }
 
         // e.4 Static Wallmark Decals
         let mut combined_wallmarks = self.wallmark_vertices.clone();
@@ -2166,11 +2262,8 @@ fn extract_lighting_env(env: Option<&MixedEnvironment>) -> ([f32; 3], [f32; 3], 
         } else {
             [0.45, -0.78, 0.43]
         };
-        // R4 phase_combine doubles the environment ambient and uses a 0.001 floor.
-        // Keep the current hemispherical estimate until the environment probes are sampled here.
-        let amb = std::array::from_fn(|axis| {
-            (2.0 * e.ambient_color[axis]).max(0.001) + 0.5 * e.hemi_color[axis]
-        });
+        // R4 phase_combine doubles ambient independently of the cubemap tint.
+        let amb = e.ambient_color.map(|channel| (2.0 * channel).max(0.001));
         (dir, e.sun_color, amb)
     } else {
         ([0.45, -0.78, 0.43], [1.0, 0.94, 0.85], [0.28, 0.30, 0.34])

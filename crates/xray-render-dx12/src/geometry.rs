@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Error, HRESULT, Result as WinResult, s};
 
-use crate::geometry_abi::{CameraConstants, MeshHandle, MeshRegistry, VERTEX_STRIDE};
+use crate::geometry_abi::{CameraConstants, MeshHandle, MeshRegistry};
 use crate::shaders::{ShaderCompileRequest, ShaderCompiler, ShaderTarget};
 
 fn failure() -> Error {
@@ -530,19 +530,21 @@ impl GeometryState {
         self.meshes.insert(mesh).ok_or_else(failure)
     }
 
-    pub fn create_static_mesh_page(
+    pub(crate) fn create_static_mesh_page(
         &mut self,
         device: &ID3D12Device,
         cmd: &ID3D12GraphicsCommandList,
-        vertices: &[crate::geometry_abi::XRayVertex],
+        vertices: &[u8],
+        stride: u32,
         indices: &[u16],
         ranges: &[StaticMeshRange],
     ) -> WinResult<Vec<MeshHandle>> {
-        let vertex_size = std::mem::size_of_val(vertices);
+        let vertex_size = vertices.len();
+        let vertex_count = vertex_size / stride as usize;
         let index_size = std::mem::size_of_val(indices);
         if vertex_size > u32::MAX as usize || index_size > u32::MAX as usize
             || ranges.iter().any(|range| {
-                range.vertices.is_empty() || range.vertices.end > vertices.len()
+                range.vertices.is_empty() || range.vertices.end > vertex_count
                     || range.indices.is_empty() || range.indices.end > indices.len()
             })
         {
@@ -551,13 +553,10 @@ impl GeometryState {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let vertex_bytes = unsafe {
-            std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), vertex_size)
-        };
         let index_bytes = unsafe {
             std::slice::from_raw_parts(indices.as_ptr().cast::<u8>(), index_size)
         };
-        let (vertex_buffer, vertex_staging) = create_static_buffer(device, vertex_bytes)?;
+        let (vertex_buffer, vertex_staging) = create_static_buffer(device, vertices)?;
         let (index_buffer, index_staging) = create_static_buffer(device, index_bytes)?;
         for (buffer, staging, size, state) in [
             (&vertex_buffer, vertex_staging, vertex_size, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER),
@@ -588,9 +587,9 @@ impl GeometryState {
                 vertices: vertex_buffer.clone(),
                 indices: index_buffer.clone(),
                 vertex_view: D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: vertex_address + range.vertices.start as u64 * u64::from(VERTEX_STRIDE),
-                    SizeInBytes: range.vertices.len() as u32 * VERTEX_STRIDE,
-                    StrideInBytes: VERTEX_STRIDE,
+                    BufferLocation: vertex_address + range.vertices.start as u64 * u64::from(stride),
+                    SizeInBytes: range.vertices.len() as u32 * stride,
+                    StrideInBytes: stride,
                 },
                 index_view: D3D12_INDEX_BUFFER_VIEW {
                     BufferLocation: index_address + range.indices.start as u64 * 2,
@@ -1133,7 +1132,7 @@ impl GeometryState {
         gbuffer_pso: &ID3D12PipelineState,
         gbuffer_root: &ID3D12RootSignature,
         srv_heap: &ID3D12DescriptorHeap,
-        rtvs: &[D3D12_CPU_DESCRIPTOR_HANDLE; 3],
+        rtvs: &[D3D12_CPU_DESCRIPTOR_HANDLE],
         dsv: D3D12_CPU_DESCRIPTOR_HANDLE,
         width: u32,
         height: u32,
@@ -1141,6 +1140,7 @@ impl GeometryState {
         push_constants: &PushDrawConstants,
         surface_constants: &[u32; 8],
         max_depth: f32,
+        forward_lighting: Option<u64>,
     ) -> WinResult<()> {
         let mesh = self.meshes.get(handle).unwrap();
         let camera = self.camera.as_ref().unwrap();
@@ -1197,6 +1197,10 @@ impl GeometryState {
             cmd.SetGraphicsRoot32BitConstants(
                 5, surface_constants.len() as u32, surface_constants.as_ptr().cast(), 0,
             );
+            if let Some(lighting) = forward_lighting {
+                cmd.SetGraphicsRootConstantBufferView(6, lighting);
+                cmd.SetGraphicsRootDescriptorTable(7, srv_heap.GetGPUDescriptorHandleForHeapStart());
+            }
             cmd.RSSetViewports(&[D3D12_VIEWPORT {
                 Width: width as f32,
                 Height: height as f32,
@@ -1209,7 +1213,7 @@ impl GeometryState {
                 right: width as i32,
                 bottom: height as i32,
             }]);
-            cmd.OMSetRenderTargets(3, Some(rtvs.as_ptr()), false, Some(&dsv));
+            cmd.OMSetRenderTargets(rtvs.len() as u32, Some(rtvs.as_ptr()), false, Some(&dsv));
             cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             cmd.IASetVertexBuffers(0, Some(&[mesh.vertex_view]));
             cmd.IASetIndexBuffer(Some(&mesh.index_view));

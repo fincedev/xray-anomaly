@@ -279,6 +279,7 @@ impl StaticVertexLayout {
             specular,
             uv0,
             uv1,
+            hemisphere: 1.0,
         })
     }
 }
@@ -292,6 +293,8 @@ pub struct StaticVertex {
     pub specular: u32,
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
+    /// Baked hemisphere occlusion in the alpha channel of packed level normals.
+    pub hemisphere: f32,
 }
 
 /// Exact 60-byte wire layout of `struct vertBoned1W` (`src/xrEngine/bone.h`).
@@ -487,6 +490,7 @@ impl OgfVertices {
                     specular: 0,
                     uv0: u.uv,
                     uv1: [0.0, 0.0],
+                    hemisphere: 1.0,
                 })
                 .collect(),
         }

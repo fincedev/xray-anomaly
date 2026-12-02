@@ -213,6 +213,7 @@ impl LevelVertexBuffer {
                 specular: 0,
                 uv0: [0.0; 2],
                 uv1: [0.0; 2],
+                hemisphere: 1.0,
             };
 
             for elem in &self.declarator.elements {
@@ -232,6 +233,9 @@ impl LevelVertexBuffer {
                     }
                     (d3d_decl_usage::NORMAL, 0) => {
                         vertex.normal = decode_normal_attr(elem.decl_type, attr)?;
+                        if elem.decl_type == d3d_decl_type::D3DCOLOR {
+                            vertex.hemisphere = f32::from(attr[3]) / 255.0;
+                        }
                     }
                     (d3d_decl_usage::COLOR, 0) => {
                         if attr.len() >= 4 {
@@ -2155,8 +2159,8 @@ mod tests {
             for c in p {
                 vb_stream.extend_from_slice(&c.to_le_bytes());
             }
-            // D3DCOLOR normal pointing +Y => [B=128, G=255, R=128, A=255]
-            vb_stream.extend_from_slice(&[128, 255, 128, 255]);
+            // D3DCOLOR packs the +Y normal into BGR and baked hemisphere into A.
+            vb_stream.extend_from_slice(&[128, 255, 128, 96]);
             // SHORT2 UV => idx * 512 => idx * 0.5
             vb_stream.extend_from_slice(&((idx as i16) * 512).to_le_bytes());
             vb_stream.extend_from_slice(&0i16.to_le_bytes());
@@ -2280,6 +2284,7 @@ mod tests {
         assert_eq!(resolved.vertices[0].position, [0.0, 0.0, 0.0]);
         assert_eq!(resolved.vertices[1].position, [2.0, 0.0, 0.0]);
         assert!((resolved.vertices[1].normal[1] - 1.0).abs() < 1e-4);
+        assert_eq!(resolved.vertices[1].hemisphere, 96.0 / 255.0);
         assert!((resolved.vertices[1].uv0[0] - 1.0).abs() < 1e-5); // vb index 2 * 512 / 1024 = 1.0
         assert_eq!(resolved.indices, vec![0, 1, 2]);
         assert_eq!(resolved.shader.unwrap().shader, "levels\\crete_wall");

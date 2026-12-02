@@ -445,7 +445,8 @@ fn test_postprocess_uncharted2_tonemap_hardware_readback() {
     renderer.wait_for_gpu().unwrap();
 
     let px = readback_rgba8(&readback, 64, 64, 32, 32);
-    let exposed = in_hdr * 1.5 / (in_hdr + 0.5);
+    // At equilibrium, exposed = in_hdr * middleGray / (exposed + lowLum).
+    let exposed = ((0.25 + 4.0 * 1.5 * in_hdr).sqrt() - 0.5) * 0.5;
     let expected_sdr = (exposed * (1.0 + exposed / (1.7 * 1.7)) / (1.0 + exposed) * 255.0).round() as i32;
     assert!((i32::from(px[0]) - expected_sdr).abs() <= 2, "Monolith SDR with filmic disabled: {px:?}");
 }

@@ -534,6 +534,7 @@ fn test_instanced_detail_foliage_hardware_readback() {
         },
         GpuDetailInstance {
             position: [0.5, 0.0, 0.0],
+            hemi_light: 0.6,
             ..Default::default()
         },
     ];
@@ -607,8 +608,8 @@ fn test_instanced_detail_foliage_hardware_readback() {
 
     let left = readback_rgba8(&readback, 64, 64, 16, 32);
     let right = readback_rgba8(&readback, 64, 64, 48, 32);
-    assert_eq!(left, [255, 255, 0, 255], "left prototype samples its opaque atlas region");
-    assert_eq!(right, [0, 255, 255, 255], "right prototype uses its own instance range");
+    assert_eq!(left, [255, 255, 0, 0], "left prototype samples its opaque atlas region and keeps zero baked hemi");
+    assert_eq!(right, [0, 255, 255, 153], "right prototype uses its own instance range and baked hemi");
 
     // Corner pixel (2, 2) outside foliage
     let corner_pixel = readback_rgba8(&readback, 64, 64, 2, 2);

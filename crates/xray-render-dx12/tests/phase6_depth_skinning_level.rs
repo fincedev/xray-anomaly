@@ -377,6 +377,7 @@ fn test_resolved_level_mesh_hardware_draw_and_readback() {
                 specular: 0,
                 uv0: [0.0, 1.0],
                 uv1: [0.0, 0.0],
+                hemisphere: 1.0,
             },
             StaticVertex {
                 position: [-0.7, 0.7, 0.5],
@@ -385,6 +386,7 @@ fn test_resolved_level_mesh_hardware_draw_and_readback() {
                 specular: 0,
                 uv0: [0.0, 0.0],
                 uv1: [0.0, 0.0],
+                hemisphere: 1.0,
             },
             StaticVertex {
                 position: [0.7, 0.7, 0.5],
@@ -393,6 +395,7 @@ fn test_resolved_level_mesh_hardware_draw_and_readback() {
                 specular: 0,
                 uv0: [1.0, 0.0],
                 uv1: [0.0, 0.0],
+                hemisphere: 1.0,
             },
             StaticVertex {
                 position: [0.7, -0.7, 0.5],
@@ -401,6 +404,7 @@ fn test_resolved_level_mesh_hardware_draw_and_readback() {
                 specular: 0,
                 uv0: [1.0, 1.0],
                 uv1: [0.0, 0.0],
+                hemisphere: 1.0,
             },
         ],
         indices: vec![0, 1, 2, 0, 2, 3],

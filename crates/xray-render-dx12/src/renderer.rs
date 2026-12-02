@@ -484,10 +484,35 @@ impl Dx12Renderer {
         indices: &[u16],
         ranges: &[crate::geometry::StaticMeshRange],
     ) -> WinResult<Vec<crate::geometry_abi::MeshHandle>> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), std::mem::size_of_val(vertices))
+        };
+        self.upload_static_mesh_page(bytes, std::mem::size_of::<crate::geometry_abi::XRayVertex>() as u32, indices, ranges)
+    }
+
+    pub fn create_level_mesh_page(
+        &mut self,
+        vertices: &[crate::geometry_abi::LevelVertex],
+        indices: &[u16],
+        ranges: &[crate::geometry::StaticMeshRange],
+    ) -> WinResult<Vec<crate::geometry_abi::MeshHandle>> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), std::mem::size_of_val(vertices))
+        };
+        self.upload_static_mesh_page(bytes, std::mem::size_of::<crate::geometry_abi::LevelVertex>() as u32, indices, ranges)
+    }
+
+    fn upload_static_mesh_page(
+        &mut self,
+        vertices: &[u8],
+        stride: u32,
+        indices: &[u16],
+        ranges: &[crate::geometry::StaticMeshRange],
+    ) -> WinResult<Vec<crate::geometry_abi::MeshHandle>> {
         self.with_asset_uploads(|renderer| {
             let cmd = renderer.asset_command_list()?;
             let handles = renderer.geometry.create_static_mesh_page(
-                &renderer.device_ctx.device, &cmd, vertices, indices, ranges,
+                &renderer.device_ctx.device, &cmd, vertices, stride, indices, ranges,
             )?;
             renderer.add_asset_staging_bytes(
                 (std::mem::size_of_val(vertices) + std::mem::size_of_val(indices)) as u64,
@@ -840,6 +865,15 @@ impl Dx12Renderer {
 
     /// Record a draw call rendering the infinite skybox with weather cycle texture blending
     pub fn draw_sky(&mut self, push: &crate::sky::SkyPushConstants) -> WinResult<()> {
+        self.draw_sky_target(push, false)
+    }
+
+    /// Draw the sky over untouched depth pixels in the scene before the SDR resolve.
+    pub fn draw_scene_sky(&mut self, push: &crate::sky::SkyPushConstants) -> WinResult<()> {
+        self.draw_sky_target(push, true)
+    }
+
+    fn draw_sky_target(&mut self, push: &crate::sky::SkyPushConstants, scene: bool) -> WinResult<()> {
         if self.sky_renderer.is_none() {
             self.sky_renderer = Some(crate::sky::SkyRenderer::new(&self.device_ctx.device)?);
         }
@@ -856,19 +890,28 @@ impl Dx12Renderer {
             .geometry
             .camera_gpu_va()
             .ok_or_else(|| windows::core::Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
-        let rtv = sc.current_rtv_handle();
+        let targets = self.gbuffer.as_ref().and_then(|gbuffer| gbuffer.targets.as_ref()).filter(|_| scene);
+        let mut push = *push;
+        push.padding[0] = f32::from(targets.is_some());
+        if let Some(targets) = targets {
+            targets.begin_combine_pass(cmd);
+        }
+        let rtv = targets.map_or_else(|| sc.current_rtv_handle(), |targets| targets.hdr_rtv());
         let dsv = sc.dsv_handle();
 
         sky.render(
             cmd,
             camera_va,
             &self.bindless_heap,
-            push,
+            &push,
             rtv,
             Some(dsv),
             self.width,
             self.height,
         );
+        if let Some(targets) = targets {
+            targets.end_combine_pass(cmd);
+        }
         Ok(())
     }
 
@@ -1274,6 +1317,34 @@ impl Dx12Renderer {
         transform_index: u32,
         surface: crate::deferred::GBufferSurface,
     ) -> WinResult<()> {
+        self.draw_gbuffer_surface_with_lightmap(handle, albedo_index, normal_index, material_index, transform_index, surface, None)
+    }
+
+    pub fn draw_level_gbuffer(
+        &mut self,
+        handle: crate::geometry_abi::MeshHandle,
+        albedo: crate::bindless::DescriptorIndex,
+        normal: crate::bindless::DescriptorIndex,
+        material: crate::bindless::DescriptorIndex,
+        surface: crate::deferred::GBufferSurface,
+        hemisphere_map: Option<crate::bindless::DescriptorIndex>,
+    ) -> WinResult<()> {
+        self.draw_gbuffer_surface_with_lightmap(
+            handle, Some(albedo), Some(normal), Some(material), u32::MAX, surface,
+            Some(hemisphere_map.map_or(u32::MAX, |index| index.0)),
+        )
+    }
+
+    fn draw_gbuffer_surface_with_lightmap(
+        &mut self,
+        handle: crate::geometry_abi::MeshHandle,
+        albedo_index: Option<crate::bindless::DescriptorIndex>,
+        normal_index: Option<crate::bindless::DescriptorIndex>,
+        material_index: Option<crate::bindless::DescriptorIndex>,
+        transform_index: u32,
+        surface: crate::deferred::GBufferSurface,
+        level_hemisphere_index: Option<u32>,
+    ) -> WinResult<()> {
         self.ensure_gbuffer()?;
         let cmd = match self.current_cmd_list.as_ref() {
             Some(c) => c,
@@ -1286,6 +1357,7 @@ impl Dx12Renderer {
         let rtvs = targets.gbuffer_rtvs();
         let dsv = targets.dsv_handle();
         let (pso, max_depth) = match surface {
+            _ if level_hemisphere_index.is_some() => (&pipeline.level_pso, 1.0),
             crate::deferred::GBufferSurface::Hud { .. } => (&pipeline.hud_pso, 0.02),
             _ => (&pipeline.pso, 1.0),
         };
@@ -1295,6 +1367,7 @@ impl Dx12Renderer {
             normal_index: normal_index.map(|i| i.0).unwrap_or(u32::MAX),
             material_index: material_index.map(|i| i.0).unwrap_or(u32::MAX),
             transform_index,
+            custom_param0: level_hemisphere_index.unwrap_or(u32::MAX),
             ..Default::default()
         };
 
@@ -1312,7 +1385,48 @@ impl Dx12Renderer {
             &push,
             &surface.root_constants(),
             max_depth,
+            None,
         )
+    }
+
+    /// Draw level transparency against the copied opaque depth, with depth writes disabled.
+    pub fn draw_level_forward(
+        &mut self,
+        draws: impl IntoIterator<Item = crate::deferred::LevelForwardDraw>,
+        lighting: &crate::deferred::LevelForwardLighting,
+        environment: Option<crate::bindless::DescriptorIndex>,
+    ) -> WinResult<()> {
+        let mut draws = draws.into_iter().peekable();
+        if draws.peek().is_none() {
+            return Ok(());
+        }
+        let cmd = self.current_cmd_list.as_ref().ok_or_else(|| windows::core::Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
+        let swapchain = self.swapchain.as_ref().ok_or_else(|| windows::core::Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
+        let pipeline = self.gbuffer.as_ref().and_then(|buffer| buffer.mesh_pipeline.as_ref())
+            .ok_or_else(|| windows::core::Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(std::ptr::from_ref(lighting).cast::<u8>(), std::mem::size_of_val(lighting))
+        };
+        let buffer = crate::geometry::UploadBuffer::new(&self.device_ctx.device, bytes)?;
+        let address = unsafe { buffer.0.GetGPUVirtualAddress() };
+        self.geometry.track_resource(buffer.0);
+        for draw in draws {
+            let push = crate::geometry::PushDrawConstants {
+                albedo_index: draw.albedo.0,
+                custom_param0: draw.hemisphere_map.map_or(u32::MAX, |index| index.0),
+                custom_param1: draw.lightmap.map_or(u32::MAX, |index| index.0),
+                custom_param2: environment.map_or(u32::MAX, |index| index.0),
+                ..Default::default()
+            };
+            self.geometry.draw_gbuffer(
+                &self.device_ctx.device, cmd, &pipeline.level_forward_pso, &pipeline.root,
+                &self.bindless_heap, &[swapchain.current_rtv_handle()], swapchain.dsv_handle(),
+                self.width, self.height, draw.mesh, &push,
+                &crate::deferred::GBufferSurface::AlphaTest(draw.alpha_ref).root_constants(),
+                1.0, Some(address),
+            )?;
+        }
+        Ok(())
     }
 
     /// Complete G-Buffer MRT rasterization pass

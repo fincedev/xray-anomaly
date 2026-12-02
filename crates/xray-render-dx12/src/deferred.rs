@@ -189,9 +189,9 @@ pub struct GpuLightParams {
     pub fog_color: [f32; 4],
     pub fog_range: [f32; 4],
     pub hud_projection: [f32; 4],
-    pub hud_environment_color: [f32; 4],
+    pub environment_color: [f32; 4],
     pub hud_ambient_hemi: [f32; 4],
-    pub hud_environment_indices: [u32; 4],
+    pub environment_indices: [u32; 4],
     pub hud_hemi_positive: [f32; 4],
     pub hud_hemi_negative: [f32; 4],
     pub _padding: [u32; 4],
@@ -213,9 +213,9 @@ impl Default for GpuLightParams {
             fog_color: [0.0; 4],
             fog_range: [0.0; 4],
             hud_projection: [0.0; 4],
-            hud_environment_color: [0.0; 4],
+            environment_color: [0.0; 4],
             hud_ambient_hemi: [0.0; 4],
-            hud_environment_indices: [u32::MAX; 4],
+            environment_indices: [u32::MAX; 4],
             hud_hemi_positive: [0.0; 4],
             hud_hemi_negative: [0.0; 4],
             _padding: [0; 4],
@@ -656,6 +656,27 @@ pub struct GBufferMeshPipeline {
     pub root: ID3D12RootSignature,
     pub pso: ID3D12PipelineState,
     pub(crate) hud_pso: ID3D12PipelineState,
+    pub(crate) level_pso: ID3D12PipelineState,
+    pub(crate) level_forward_pso: ID3D12PipelineState,
+}
+
+#[repr(C)]
+pub struct LevelForwardLighting {
+    pub ambient: [f32; 4],
+    pub hemi: [f32; 4],
+    pub sun_color: [f32; 4],
+    pub sun_direction: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub fog_range: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+pub struct LevelForwardDraw {
+    pub mesh: crate::geometry_abi::MeshHandle,
+    pub albedo: DescriptorIndex,
+    pub lightmap: Option<DescriptorIndex>,
+    pub hemisphere_map: Option<DescriptorIndex>,
+    pub alpha_ref: u8,
 }
 
 impl GBufferMeshPipeline {
@@ -717,7 +738,13 @@ impl GBufferMeshPipeline {
             Num32BitValues: 8,
         };
 
-        let parameters = [camera, textures, push, transforms, lights, surface];
+        let mut forward = camera;
+        forward.Anonymous.Descriptor.ShaderRegister = 3;
+        forward.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        let cube_range = D3D12_DESCRIPTOR_RANGE { RegisterSpace: 2, ..range };
+        let mut cubes = textures;
+        cubes.Anonymous.DescriptorTable.pDescriptorRanges = &cube_range;
+        let parameters = [camera, textures, push, transforms, lights, surface, forward, cubes];
 
         let sampler = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -733,11 +760,18 @@ impl GBufferMeshPipeline {
             ..Default::default()
         };
 
+        let samplers = [sampler, D3D12_STATIC_SAMPLER_DESC {
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ShaderRegister: 1,
+            ..sampler
+        }];
         let root_desc = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: parameters.len() as u32,
             pParameters: parameters.as_ptr(),
-            NumStaticSamplers: 1,
-            pStaticSamplers: &sampler,
+            NumStaticSamplers: samplers.len() as u32,
+            pStaticSamplers: samplers.as_ptr(),
             Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
         };
 
@@ -916,7 +950,59 @@ impl GBufferMeshPipeline {
             ..Default::default()
         };
 
+        let level_vs = compiler.compile(&ShaderCompileRequest::new(source, "vs_level", ShaderTarget::Vertex6_0))
+            .map_err(|error| {
+                eprintln!("[GBufferMeshPipeline] vs_level compile failed: {error:?}");
+                failure()
+            })?;
+        let level_ps = compiler.compile(&ShaderCompileRequest::new(source, "ps_level_gbuffer", ShaderTarget::Pixel6_0))
+            .map_err(|error| {
+                eprintln!("[GBufferMeshPipeline] ps_level_gbuffer compile failed: {error:?}");
+                failure()
+            })?;
+        let level_forward_ps = compiler.compile(&ShaderCompileRequest::new(source, "ps_level_forward", ShaderTarget::Pixel6_0))
+            .map_err(|error| {
+                eprintln!("[GBufferMeshPipeline] ps_level_forward compile failed: {error:?}");
+                failure()
+            })?;
+        use crate::geometry_abi::LevelVertex;
+        let mut level_inputs = input_elements.to_vec();
+        level_inputs.extend([
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: windows::core::s!("TEXCOORD"),
+                SemanticIndex: 1,
+                Format: DXGI_FORMAT_R32G32_FLOAT,
+                AlignedByteOffset: std::mem::offset_of!(LevelVertex, lightmap_uv) as u32,
+                ..Default::default()
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: windows::core::s!("TEXCOORD"),
+                SemanticIndex: 2,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                AlignedByteOffset: std::mem::offset_of!(LevelVertex, hemisphere) as u32,
+                ..Default::default()
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: windows::core::s!("COLOR"),
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                AlignedByteOffset: std::mem::offset_of!(LevelVertex, color) as u32,
+                ..Default::default()
+            },
+        ]);
         let pso = unsafe { device.CreateGraphicsPipelineState(&pso_desc) };
+        pso_desc.VS = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: level_vs.as_ptr().cast(),
+            BytecodeLength: level_vs.len(),
+        };
+        pso_desc.PS = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: level_ps.as_ptr().cast(),
+            BytecodeLength: level_ps.len(),
+        };
+        pso_desc.InputLayout = D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: level_inputs.as_ptr(),
+            NumElements: level_inputs.len() as u32,
+        };
+        let level_pso = unsafe { device.CreateGraphicsPipelineState(&pso_desc) };
         pso_desc.VS = D3D12_SHADER_BYTECODE {
             pShaderBytecode: hud_vs.as_ptr().cast(),
             BytecodeLength: hud_vs.len(),
@@ -932,9 +1018,37 @@ impl GBufferMeshPipeline {
         let pipelines = pso.and_then(|pso| unsafe {
             device.CreateGraphicsPipelineState(&pso_desc).map(|hud_pso| (pso, hud_pso))
         });
+        pso_desc.VS = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: level_vs.as_ptr().cast(),
+            BytecodeLength: level_vs.len(),
+        };
+        pso_desc.PS = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: level_forward_ps.as_ptr().cast(),
+            BytecodeLength: level_forward_ps.len(),
+        };
+        pso_desc.InputLayout = D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: level_inputs.as_ptr(),
+            NumElements: level_inputs.len() as u32,
+        };
+        pso_desc.NumRenderTargets = 1;
+        pso_desc.RTVFormats[1..].fill(DXGI_FORMAT_UNKNOWN);
+        pso_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        pso_desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            LogicOpEnable: false.into(),
+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let level_forward_pso = unsafe { device.CreateGraphicsPipelineState(&pso_desc) };
         unsafe { std::mem::ManuallyDrop::drop(&mut pso_desc.pRootSignature) };
         let (pso, hud_pso) = pipelines?;
-        Ok(Self { root, pso, hud_pso })
+        Ok(Self { root, pso, hud_pso, level_pso: level_pso?, level_forward_pso: level_forward_pso? })
     }
 }
 

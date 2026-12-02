@@ -54,8 +54,10 @@ PostprocessVSOutput vs_postprocess(uint vertex_id : SV_VertexID)
     output.exposure = 1.0;
     if (tonemap_mode == 4 && middle_gray.y > 0.0 && scene_texture_index != 0xFFFFFFFF)
     {
-        // Estimate the average HDR luminance on the same 8x8 grid as the final
-        // Monolith reduction. The fullscreen triangle shares a single exposure.
+        // Estimate luminance on the final Monolith reduction's 8x8 grid.
+        // bloom_luminance_3 meters the already exposed HDR buffer, so solve
+        // scale = middleGray / (avgLuminance * scale * weight + lowLum) for
+        // the steady-state exposure. Our HDR scene is still unexposed here.
         Texture2D scene = g_textures[NonUniformResourceIndex(scene_texture_index)];
         float brightness = 0.0;
         for (uint y = 0; y < 8; ++y)
@@ -66,7 +68,10 @@ PostprocessVSOutput vs_postprocess(uint vertex_id : SV_VertexID)
                 brightness += dot(color, float3(0.2125, 0.7154, 0.0721));
             }
         }
-        output.exposure = middle_gray.x / max((brightness / 64.0) * middle_gray.y + middle_gray.z, 0.0001);
+        float luminance = (brightness / 64.0) * middle_gray.y;
+        float low_lum = middle_gray.z;
+        output.exposure = 2.0 * middle_gray.x
+            / max(low_lum + sqrt(low_lum * low_lum + 4.0 * luminance * middle_gray.x), 0.0001);
     }
     return output;
 }

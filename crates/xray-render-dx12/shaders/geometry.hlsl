@@ -33,9 +33,21 @@ cbuffer GBufferSurfaceConstants : register(b2)
 };
 
 Texture2D g_textures[] : register(t0);
+TextureCube g_level_environment[] : register(t0, space2);
 SamplerState g_sampler : register(s0);
+SamplerState g_lightmap_sampler : register(s1);
 ByteAddressBuffer g_transforms : register(t0, space1);
 ByteAddressBuffer g_lights : register(t1, space1);
+
+cbuffer LevelForwardLighting : register(b3)
+{
+    float4 forward_ambient;
+    float4 forward_hemi;
+    float4 forward_sun_color;
+    float4 forward_sun_direction;
+    float4 forward_fog_color;
+    float4 forward_fog_range;
+};
 
 struct GpuLightData
 {
@@ -94,6 +106,8 @@ struct PSInput
     float3 bitangent : BINORMAL;
     float4 world_pos : TEXCOORD1;
     float3 model_light : COLOR0;
+    float3 baked_light : TEXCOORD2;
+    float4 baked_color : COLOR1;
 };
 
 // Fast depth-only prepass & shadow map rasterization vertex shader
@@ -148,6 +162,17 @@ PSInput vs_main(VSInput input)
     output.bitangent = cross(world_normal, world_tangent);
     output.world_pos = world_pos;
     output.model_light = 0.0;
+    output.baked_light = float3(0.0, 0.0, 1.0);
+    output.baked_color = 0.0;
+    return output;
+}
+
+PSInput vs_level(VSInput input, float2 lightmap_uv : TEXCOORD1,
+                 float hemisphere : TEXCOORD2, float4 color : COLOR0)
+{
+    PSInput output = vs_main(input);
+    output.baked_light = float3(lightmap_uv, hemisphere);
+    output.baked_color = color.bgra;
     return output;
 }
 
@@ -392,6 +417,58 @@ GBufferOutput ps_gbuffer(PSInput input)
     output.normal = float4(world_normal * 0.5 + 0.5, roughness);
     output.material = float4(metallic, roughness, specular, 1.0);
     return output;
+}
+
+GBufferOutput ps_level_gbuffer(PSInput input)
+{
+    GBufferOutput output = ps_gbuffer(input);
+    // deffer_base uses the lightmap's alpha when USE_LM_HEMI is set,
+    // otherwise it reads the packed normal's alpha. BmmD stores hemi in the base map.
+    if (terrain_mask_index == 0xFFFFFFFF)
+    {
+        output.albedo.a = input.baked_light.z;
+        if (custom_param0 != 0xFFFFFFFF)
+            output.albedo.a = g_textures[NonUniformResourceIndex(custom_param0)]
+                .Sample(g_lightmap_sampler, input.baked_light.xy).a;
+    }
+    output.material.a = 0.75; // Static level surface with baked hemisphere.
+    return output;
+}
+
+float4 ps_level_forward(PSInput input) : SV_Target0
+{
+    float4 base = g_textures[NonUniformResourceIndex(albedo_index)].Sample(g_sampler, input.uv);
+    if (base.a <= (float)surface_alpha_ref / 255.0)
+        discard;
+
+    // Monolith's lmapE / vert passes combine baked RGB, sun and hemisphere.
+    float3 N = normalize(input.normal);
+    float3 hemi = forward_hemi.rgb * (0.5 + 0.5 * N.y);
+    float3 sun = forward_sun_color.rgb * dot(N, forward_sun_direction.xyz);
+    float4 baked = input.baked_color;
+    float h = input.baked_light.z;
+    if (custom_param1 != 0xFFFFFFFF)
+    {
+        baked = g_textures[NonUniformResourceIndex(custom_param1)].Sample(g_lightmap_sampler, input.baked_light.xy);
+        if (custom_param0 != 0xFFFFFFFF)
+            h = g_textures[NonUniformResourceIndex(custom_param0)].Sample(g_lightmap_sampler, input.baked_light.xy).a;
+        if (custom_param2 != 0xFFFFFFFF)
+        {
+            float3 direction = reflect(input.world_pos.xyz - cam_pos.xyz, N);
+            float3 reflection = g_level_environment[NonUniformResourceIndex(custom_param2)]
+                .Sample(g_lightmap_sampler, direction).rgb;
+            base.rgb = lerp(reflection, base.rgb, base.a);
+        }
+    }
+
+    float3 color = 2.0 * base.rgb * (forward_ambient.rgb + baked.rgb + baked.a * sun + h * hemi);
+    float fog = 1.0;
+    if (forward_fog_range.y > forward_fog_range.x)
+    {
+        float eye_depth = mul(view, input.world_pos).z;
+        fog = saturate((forward_fog_range.y - eye_depth) / (forward_fog_range.y - forward_fog_range.x));
+    }
+    return float4(lerp(forward_fog_color.rgb, color, fog), base.a * fog * fog);
 }
 
 GBufferOutput ps_hud_gbuffer(PSInput input)

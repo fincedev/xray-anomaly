@@ -34,6 +34,7 @@ struct DetailVSOutput
     float4 lighting : COLOR0;
     float alpha : TEXCOORD1;
     float3 normal : TEXCOORD2;
+    float hemisphere : TEXCOORD3;
 };
 
 struct DetailInstanceData
@@ -106,6 +107,7 @@ DetailVSOutput vs_detail(uint vertex_id : SV_VertexID, uint instance_id : SV_Ins
     output.uv = uv;
     output.lighting = lit_color;
     output.alpha = inst.alpha;
+    output.hemisphere = inst.hemi_light;
     // Native detail_s/detail_w use the clump's radial normal, biased upward,
     // and blend it with the original vertex position.
     output.normal = lerp(normalize(world_pos - inst.position + float3(0.0, 0.75, 0.0)), v0.xyz, 0.25);
@@ -143,7 +145,9 @@ DetailGBufferOutput ps_detail_gbuffer(DetailVSOutput input)
 {
     DetailGBufferOutput output;
     output.albedo = sample_detail(input);
+    // deffer_detail_s/deffer_detail_w pass the slot's baked hemi to deffer_base.
+    output.albedo.a = input.hemisphere;
     output.normal = float4(normalize(input.normal) * 0.5 + 0.5, 1.0);
-    output.material = float4(0.0, 1.0, 2.0 / 255.0, 1.0); // def_gloss
+    output.material = float4(0.0, 1.0, 2.0 / 255.0, 0.75); // def_gloss, baked hemisphere
     return output;
 }

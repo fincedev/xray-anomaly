@@ -37,9 +37,9 @@ cbuffer LightParams : register(b2)
     float4 FogColor;
     float4 FogRange; // [near, far, 0, 0]
     float4 HudProjection; // Perspective projection terms [x scale, y scale, z scale, z offset]
-    float4 HudEnvironmentColor; // [RGB tint, weather blend]
+    float4 EnvironmentColor; // [RGB tint, weather blend]
     float4 HudAmbientHemi; // [RGB ambient, scalar hemisphere fallback]
-    uint4 HudEnvironmentIndices;
+    uint4 EnvironmentIndices;
     float4 HudHemiPositive;
     float4 HudHemiNegative;
 };
@@ -193,7 +193,8 @@ float4 ps_deferred_combine(VSOutput input) : SV_Target0
 
     // HUD geometry uses its own projection and Monolith's rmNear viewport [0, 0.02].
     bool is_hud = material_sample.a < 0.5 && HudProjection.x > 0.0;
-    float metallic = is_hud ? 0.0 : material_sample.r;
+    bool is_level = material_sample.a > 0.5 && material_sample.a < 0.9;
+    float metallic = is_hud || is_level ? 0.0 : material_sample.r;
     float4 projection = is_hud ? HudProjection : float4(proj[0][0], proj[1][1], proj[2][2], proj[2][3]);
     float depth_ndc = is_hud ? depth / 0.02 : depth;
     float2 ndc_xy = float2(input.uv.x * 2.0 - 1.0, (1.0 - input.uv.y) * 2.0 - 1.0);
@@ -287,26 +288,26 @@ float4 ps_deferred_combine(VSOutput input) : SV_Target0
 
     // Ambient Lighting
     float3 irradiance = AmbientColor.rgb;
-    if (is_hud && HudEnvironmentIndices.x != 0xFFFFFFFF)
+    if ((is_hud || is_level) && EnvironmentIndices.x != 0xFFFFFFFF)
     {
         // Monolith hmodel: tint and blend the two weather irradiance maps,
         // square the diffuse color, then apply the material LUT's diffuse response.
-        float3 sky_a = g_environment_cubes[NonUniformResourceIndex(HudEnvironmentIndices.x)]
+        float3 sky_a = g_environment_cubes[NonUniformResourceIndex(EnvironmentIndices.x)]
             .SampleLevel(g_environment_sampler, normal, 0).rgb;
-        float3 sky_b = g_environment_cubes[NonUniformResourceIndex(HudEnvironmentIndices.y)]
+        float3 sky_b = g_environment_cubes[NonUniformResourceIndex(EnvironmentIndices.y)]
             .SampleLevel(g_environment_sampler, normal, 0).rgb;
-        float3 environment = lerp(sky_a, sky_b, HudEnvironmentColor.w) * HudEnvironmentColor.rgb;
+        float3 environment = lerp(sky_a, sky_b, EnvironmentColor.w) * EnvironmentColor.rgb;
         float3 hemisphere = float3(
             normal.x >= 0.0 ? HudHemiPositive.x : HudHemiNegative.x,
             normal.y >= 0.0 ? HudHemiPositive.y : HudHemiNegative.y,
             normal.z >= 0.0 ? HudHemiPositive.z : HudHemiNegative.z
         );
-        float h = saturate(max(HudAmbientHemi.w, dot(hemisphere, abs(normal))));
+        float h = is_level ? albedo_sample.a : saturate(max(HudAmbientHemi.w, dot(hemisphere, abs(normal))));
         float4 diffuse_response = float4(pow(h, 0.75), pow(h, 0.9), h, h);
         float slice = clamp(material_sample.r * 4.0 - 0.5, 0.0, 3.0);
         uint lo = (uint)slice;
         float weight = lerp(diffuse_response[lo], diffuse_response[min(lo + 1, 3)], frac(slice));
-        irradiance = HudAmbientHemi.rgb + environment * environment * weight;
+        irradiance = (is_hud ? HudAmbientHemi.rgb : AmbientColor.rgb) + environment * environment * weight;
     }
     float3 ambient = irradiance * albedo_sample.rgb;
 
