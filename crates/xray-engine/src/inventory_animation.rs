@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use xray_core::ltx_loader::OwnedLtxDocument;
 use xray_formats::envelopes::ObjectMotion;
 use xray_formats::ogf::{XRayMatrix, matrix_set_xyzi_translate};
@@ -22,23 +24,22 @@ pub(crate) struct BackpackCue {
     camera: Option<ObjectMotion>,
 }
 
-pub(crate) struct BackpackSequence {
+pub(crate) struct BackpackAssets {
     pub config: OwnedLtxDocument,
     pub opening: BackpackCue,
     pub closing: BackpackCue,
+}
+
+pub(crate) struct BackpackSequence {
+    pub assets: Arc<BackpackAssets>,
     pub phase: BackpackPhase,
     pub elapsed: f32,
     pub was_crouched: bool,
     pub active_slot: u8,
 }
 
-impl BackpackSequence {
-    pub fn load(
-        vfs: &VirtualFileSystem,
-        community_index: i32,
-        was_crouched: bool,
-        active_slot: u8,
-    ) -> Option<Self> {
+impl BackpackAssets {
+    pub fn load(vfs: &VirtualFileSystem, community_index: i32) -> Option<Self> {
         let effects =
             load_ltx_tree_from_vfs(vfs, "configs/items/items/ea_addon_backpack.ltx", &[]).ok()?;
         let config =
@@ -83,16 +84,24 @@ impl BackpackSequence {
             config,
             opening,
             closing,
+        })
+    }
+}
+
+impl BackpackSequence {
+    pub fn start(assets: Arc<BackpackAssets>, was_crouched: bool, active_slot: u8) -> Self {
+        Self {
+            assets,
             phase: BackpackPhase::Opening,
             elapsed: 0.0,
             was_crouched,
             active_slot,
-        })
+        }
     }
 
     pub fn advance(&mut self, dt: f32) -> bool {
         self.elapsed += dt;
-        if self.phase == BackpackPhase::Opening && self.elapsed >= self.opening.duration {
+        if self.phase == BackpackPhase::Opening && self.elapsed >= self.assets.opening.duration {
             self.phase = BackpackPhase::Open;
             self.elapsed = 0.0;
             return true;
@@ -107,15 +116,15 @@ impl BackpackSequence {
 
     pub fn ready_to_restore(&self) -> bool {
         self.phase == BackpackPhase::Closing
-            && self.elapsed >= self.closing.duration + CLOSE_RECOVERY_SEC
+            && self.elapsed >= self.assets.closing.duration + CLOSE_RECOVERY_SEC
     }
 
     pub fn motion(&self) -> Option<(&BackpackCue, &str)> {
         match self.phase {
-            BackpackPhase::Opening => Some((&self.opening, "anm_ea_show")),
-            BackpackPhase::Open => Some((&self.opening, "anm_ea_idle")),
-            BackpackPhase::Closing if self.elapsed < self.closing.duration => {
-                Some((&self.closing, "anm_ea_show"))
+            BackpackPhase::Opening => Some((&self.assets.opening, "anm_ea_show")),
+            BackpackPhase::Open => Some((&self.assets.opening, "anm_ea_idle")),
+            BackpackPhase::Closing if self.elapsed < self.assets.closing.duration => {
+                Some((&self.assets.closing, "anm_ea_show"))
             }
             BackpackPhase::Closing => None,
         }
@@ -123,8 +132,8 @@ impl BackpackSequence {
 
     pub fn camera_offset(&self) -> Option<XRayMatrix> {
         let cue = match self.phase {
-            BackpackPhase::Opening => &self.opening,
-            BackpackPhase::Closing => &self.closing,
+            BackpackPhase::Opening => &self.assets.opening,
+            BackpackPhase::Closing => &self.assets.closing,
             BackpackPhase::Open => return None,
         };
         let motion = cue.camera.as_ref()?;

@@ -208,6 +208,9 @@ impl EngineRuntime {
 
     /// Attach the assets and preferences needed before showing the title menu.
     pub fn attach_title_vfs(&mut self, vfs: Arc<VirtualFileSystem>) {
+        if self.vfs.as_ref().is_none_or(|mounted| !Arc::ptr_eq(mounted, &vfs)) {
+            self.hud_weapon.reset_backpack_assets();
+        }
         if let Ok(profile) = vfs.read_to_string_lossy("user.ltx") {
             if let Some(bridge) = &mut self.render_bridge {
                 bridge.load_render_profile(&profile);
@@ -511,6 +514,11 @@ impl EngineRuntime {
         }
 
         self.inventory.actor_stats = alife.actor_stats.clone();
+        if self.backpack_animations && let Some(vfs) = &self.vfs {
+            self.hud_weapon.preload_backpack_sounds(
+                vfs, self.inventory.actor_stats.community_index, &mut self.audio,
+            );
+        }
         let (mut pos, mut angles, hp) = if let Some(actor) = alife.host_actor()
             && actor.position != [0.0, 0.0, 0.0]
         {
@@ -952,9 +960,7 @@ impl EngineRuntime {
 
         // Ignore modal and gameplay bindings until the backpack transition is complete.
         let inventory_was_transitioning = self.hud_weapon.backpack_blocks_input();
-        if self.hud_weapon.advance_backpack(
-            self.timer.raw_delta_time(), self.vfs.as_deref(), &mut self.audio,
-        ) {
+        if self.hud_weapon.advance_backpack(self.timer.raw_delta_time(), &mut self.audio) {
             self.inventory.set_open(true, None);
         }
         let travel_prompt_open = self.level_transition.active_prompt.is_some();
@@ -1144,6 +1150,7 @@ impl EngineRuntime {
         // Attach VFS asset cache to HUD viewmodels if already mounted
         if let Some(vfs) = &self.vfs {
             self.hud_weapon.ensure_active_ogfs_loaded(vfs);
+            self.hud_weapon.prepare_backpack_weapon_draw(vfs);
         }
 
         // Step first-person weapon state machine (suppress firing/ADS/swaps when a modal UI is open)

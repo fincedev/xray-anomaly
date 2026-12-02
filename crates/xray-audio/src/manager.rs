@@ -414,6 +414,14 @@ impl AudioManager {
         None
     }
 
+    /// Register a VFS clip decoded off the audio caller's thread.
+    pub fn cache_vfs_clip(&mut self, clip: Arc<SoundClip>) {
+        let key = clip.name.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.clip_cache.entry(key).or_insert(clip);
+        }
+    }
+
     fn resolve_or_synthesize<F>(&mut self, candidates: &[&str], synth_key: &str, synth: F) -> Arc<SoundClip>
     where
         F: FnOnce() -> SoundClip,

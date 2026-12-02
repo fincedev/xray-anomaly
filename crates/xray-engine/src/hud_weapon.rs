@@ -15,9 +15,10 @@
 //!   weapon discharge + bullet impact SFX.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use xray_core::ltx_loader::{glob_matches_ascii, OwnedLtxDocument};
-use xray_audio::{resolve_surface_category, AudioManager, SurfaceMaterialCategory};
+use xray_audio::{decode_ogg_from_vfs, resolve_surface_category, AudioManager, SoundClip, SurfaceMaterialCategory};
 use xray_formats::camera::{
     hud_projection_matrix as fmt_hud_projection_matrix, Dx12CameraConstants, DEFAULT_HUD_FOV_FACTOR,
 };
@@ -28,7 +29,7 @@ use xray_formats::lanims::pack_argb;
 use xray_formats::ogf::{
     matrix_invert_43, matrix_mul_43, matrix_mul_44, matrix_rotate_x, matrix_rotate_y, matrix_rotate_z,
     matrix_set_hpb, vector_generate_orthonormal_basis,
-    BonePoseMatrices, OgfModel, OgfTextureLink, XRayMatrix,
+    BonePoseMatrices, OgfModel, OgfSkeleton, OgfTextureLink, XRayMatrix,
 };
 use xray_formats::omf::OmfMotions;
 use xray_formats::particles::{
@@ -46,7 +47,7 @@ use xray_vfs::{normalize_virtual_path, VirtualFileSystem};
 use crate::alife_manager::{AlifeManager, EntityRole};
 use crate::camera::{FirstPersonCamera, DEFAULT_FOV_DEG};
 use crate::input::{Action, EngineInput};
-use crate::inventory_animation::{BackpackPhase, BackpackSequence};
+use crate::inventory_animation::{BackpackAssets, BackpackPhase, BackpackSequence};
 use crate::world_loader::LoadedWorld;
 
 /// Far clipping plane for first-person HUD geometry (`hud_projection_matrix`).
@@ -72,11 +73,10 @@ fn hud_measure_transform(position: [f32; 3], orientation_degrees: [f32; 3]) -> X
 
 fn load_hud_motion(
     vfs: &VirtualFileSystem,
-    asset: &CachedHudOgfAsset,
+    skeleton: &OgfSkeleton,
     model_path: &str,
     clip: &str,
 ) -> Option<(OmfMotions, usize)> {
-    let skeleton = asset.model.skeleton.as_ref()?;
     let find_clip = |motions: OmfMotions| {
         let index = motions.clips.iter().position(|motion| motion.name.eq_ignore_ascii_case(clip))?;
         let bones = motions.map_bones_to_skeleton(skeleton).ok()?;
@@ -133,8 +133,13 @@ struct HudShowMotion {
 }
 
 impl HudShowMotion {
-    fn load(vfs: &VirtualFileSystem, asset: &CachedHudOgfAsset, clip: &str, alias_speed: f32) -> Option<Self> {
-        let (mut motions, index) = load_hud_motion(vfs, asset, &asset.vpath, clip)?;
+    fn load(
+        vfs: &VirtualFileSystem,
+        (path, skeleton): &(String, OgfSkeleton),
+        clip: &str,
+        alias_speed: f32,
+    ) -> Option<Self> {
+        let (mut motions, index) = load_hud_motion(vfs, skeleton, path, clip)?;
         let clip = motions.clips.swap_remove(index);
         let speed = motions.defs.iter().find(|definition| definition.name == clip.name)
             .map_or(1.0, |definition| definition.speed) * alias_speed;
@@ -160,6 +165,51 @@ struct BackpackWeaponDraw {
     right: HudShowMotion,
     left: Option<HudShowMotion>,
     item: Option<HudShowMotion>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BackpackDrawKey {
+    hands: [String; 2],
+    item: String,
+    show: Option<String>,
+    show_empty: Option<String>,
+    draw_sound: Option<String>,
+}
+
+struct BackpackDrawAssets {
+    key: BackpackDrawKey,
+    // The first entry is the normal draw and the second is the empty-magazine variant.
+    motions: OnceLock<[Option<Arc<BackpackWeaponDraw>>; 2]>,
+    draw_sound: OnceLock<Arc<SoundClip>>,
+}
+
+impl BackpackDrawAssets {
+    fn load(
+        &self,
+        vfs: &VirtualFileSystem,
+        [right, left, item]: [Option<(String, OgfSkeleton)>; 3],
+    ) {
+        if let Some(sound) = &self.key.draw_sound
+            && let Ok(decoded) = decode_ogg_from_vfs(vfs, sound)
+        {
+            let _ = self.draw_sound.set(decoded.into_sound_clip(sound));
+        }
+        let load_draw = |alias: &str| {
+            let mut fields = alias.split(',').map(str::trim);
+            let hands_clip = fields.next()?;
+            let item_clip = fields.next().filter(|clip| !clip.is_empty()).unwrap_or(hands_clip);
+            let speed = fields.next().and_then(|value| value.parse().ok()).unwrap_or(1.0);
+            let right = HudShowMotion::load(vfs, right.as_ref()?, hands_clip, speed)?;
+            (right.duration() > 0.0).then(|| Arc::new(BackpackWeaponDraw {
+                right,
+                left: left.as_ref().and_then(|model| HudShowMotion::load(vfs, model, hands_clip, speed)),
+                item: item.as_ref().and_then(|model| HudShowMotion::load(vfs, model, item_clip, speed)),
+            }))
+        };
+        let normal = self.key.show.as_deref().and_then(load_draw);
+        let empty = self.key.show_empty.as_deref().map_or_else(|| normal.clone(), load_draw);
+        let _ = self.motions.set([normal, empty]);
+    }
 }
 
 /// Resolve X-Ray sound aliases and discard the optional volume/delay CSV fields.
@@ -513,8 +563,10 @@ pub struct HudWeaponController {
     outfit_section: Option<String>,
     idle_poses: BTreeMap<(String, String, bool), Option<BonePalette>>,
     backpack: Option<BackpackSequence>,
+    backpack_assets: Option<(i32, Option<Arc<BackpackAssets>>)>,
     backpack_motions: BTreeMap<(String, String), Option<(OmfMotions, usize)>>,
-    backpack_weapon_draw: Option<BackpackWeaponDraw>,
+    backpack_draw_assets: Option<Arc<BackpackDrawAssets>>,
+    backpack_weapon_draw: Option<Arc<BackpackWeaponDraw>>,
     ogf_cache: BTreeMap<String, Option<CachedHudOgfAsset>>,
     active_sparks: Vec<SparkParticle>,
 
@@ -551,7 +603,9 @@ impl Default for HudWeaponController {
             outfit_section: None,
             idle_poses: BTreeMap::new(),
             backpack: None,
+            backpack_assets: None,
             backpack_motions: BTreeMap::new(),
+            backpack_draw_assets: None,
             backpack_weapon_draw: None,
             applied_sound_specs: Default::default(),
             ogf_cache: BTreeMap::new(),
@@ -570,7 +624,11 @@ impl HudWeaponController {
     /// Active equipped [`WeaponSpec`].
     #[inline]
     pub fn active_weapon(&self) -> &WeaponSpec {
-        let idx = (self.active_slot.saturating_sub(1) as usize).min(5);
+        self.weapon_in_slot(self.active_slot)
+    }
+
+    fn weapon_in_slot(&self, slot: u8) -> &WeaponSpec {
+        let idx = (slot.saturating_sub(1) as usize).min(5);
         &self.slots[idx]
     }
 
@@ -773,19 +831,31 @@ impl HudWeaponController {
     }
 
     fn weapon_hud_config(&self) -> Option<(&OwnedLtxDocument, &str)> {
+        self.weapon_hud_config_for(self.active_weapon())
+    }
+
+    fn weapon_hud_config_for(&self, weapon: &WeaponSpec) -> Option<(&OwnedLtxDocument, &str)> {
         let config = self.sound_config.as_ref()?;
-        let section = config.read_str(&self.active_weapon().section, "hud")?;
+        let section = config.read_str(&weapon.section, "hud")?;
         Some((config, section))
     }
 
     fn active_weapon_ogf(&self) -> String {
-        self.weapon_hud_config()
+        self.weapon_ogf(self.active_weapon())
+    }
+
+    fn weapon_ogf(&self, weapon: &WeaponSpec) -> String {
+        self.weapon_hud_config_for(weapon)
             .and_then(|(config, section)| config.read_str(section, "item_visual"))
             .filter(|visual| !visual.is_empty())
-            .map_or_else(|| self.active_weapon().weapon_hud_ogf.clone(), Self::ogf_path)
+            .map_or_else(|| weapon.weapon_hud_ogf.clone(), Self::ogf_path)
     }
 
     fn active_hands_ogfs(&self) -> [String; 2] {
+        self.hands_ogfs(self.active_weapon())
+    }
+
+    fn hands_ogfs(&self, weapon: &WeaponSpec) -> [String; 2] {
         if let Some(config) = &self.sound_config {
             let hud_section = self.player_hud_section(config);
             if let Some(visual) = config.read_str(hud_section, "visual").filter(|visual| !visual.is_empty()) {
@@ -795,7 +865,7 @@ impl HudWeaponController {
                 return [Self::ogf_path(visual), Self::ogf_path(second)];
             }
         }
-        let fallback = &self.active_weapon().hands_hud_ogf;
+        let fallback = &weapon.hands_hud_ogf;
         [fallback.clone(), fallback.clone()]
     }
 
@@ -819,9 +889,10 @@ impl HudWeaponController {
             let Some(key) = self.idle_pose_key(path, alias, item) else { continue };
             if !self.idle_poses.contains_key(&key) {
                 let pose = self.cached_ogf(path).and_then(|asset| {
-                    let motion = load_hud_motion(vfs, asset, &key.0, &key.1)
+                    let skeleton = asset.model.skeleton.as_ref()?;
+                    let motion = load_hud_motion(vfs, skeleton, &key.0, &key.1)
                         .or_else(|| if item && key.1 != "idle" {
-                            load_hud_motion(vfs, asset, &key.0, "idle")
+                            load_hud_motion(vfs, skeleton, &key.0, "idle")
                         } else { None })?;
                     sample_hud_pose(asset, &motion, 0.0, item)
                 });
@@ -1023,6 +1094,30 @@ impl HudWeaponController {
         Some((hand_transform, item_transform))
     }
 
+    pub(crate) fn reset_backpack_assets(&mut self) {
+        self.backpack_assets = None;
+        self.backpack_motions.clear();
+        self.backpack_draw_assets = None;
+    }
+
+    fn backpack_assets(&mut self, vfs: &VirtualFileSystem, community_index: i32) -> Option<Arc<BackpackAssets>> {
+        let cached = &mut self.backpack_assets;
+        if cached.as_ref().is_none_or(|(community, _)| *community != community_index) {
+            *cached = Some((community_index, BackpackAssets::load(vfs, community_index).map(Arc::new)));
+        }
+        cached.as_ref()?.1.clone()
+    }
+
+    pub(crate) fn preload_backpack_sounds(
+        &mut self, vfs: &VirtualFileSystem, community_index: i32, audio: &mut AudioManager,
+    ) {
+        if let Some(assets) = self.backpack_assets(vfs, community_index) {
+            for sound in [&assets.opening.sound, &assets.closing.sound].into_iter().flatten() {
+                audio.load_clip_from_vfs(sound);
+            }
+        }
+    }
+
     pub(crate) fn start_backpack(
         &mut self,
         vfs: &VirtualFileSystem,
@@ -1030,12 +1125,12 @@ impl HudWeaponController {
         was_crouched: bool,
         audio: &mut AudioManager,
     ) -> bool {
-        let Some(sequence) = BackpackSequence::load(vfs, community_index, was_crouched, self.active_slot)
+        let Some(assets) = self.backpack_assets(vfs, community_index)
             else { return false };
-        if let Some(sound) = &sequence.opening.sound {
+        if let Some(sound) = &assets.opening.sound {
             audio.play_ui_click(sound);
         }
-        self.backpack = Some(sequence);
+        self.backpack = Some(BackpackSequence::start(assets, was_crouched, self.active_slot));
         true
     }
 
@@ -1043,7 +1138,7 @@ impl HudWeaponController {
         let Some(sequence) = &mut self.backpack else { return false };
         if sequence.phase == BackpackPhase::Open {
             sequence.close();
-            if let Some(sound) = &sequence.closing.sound {
+            if let Some(sound) = &sequence.assets.closing.sound {
                 audio.play_ui_click(sound);
             }
         }
@@ -1063,17 +1158,23 @@ impl HudWeaponController {
         Some(sequence.phase != BackpackPhase::Closing || sequence.was_crouched)
     }
 
-    pub(crate) fn advance_backpack(&mut self, dt: f32, vfs: Option<&VirtualFileSystem>, audio: &mut AudioManager) -> bool {
+    pub(crate) fn advance_backpack(&mut self, dt: f32, audio: &mut AudioManager) -> bool {
         let Some(sequence) = &mut self.backpack else { return false };
         let opened = sequence.advance(dt);
         if sequence.ready_to_restore() {
             self.active_slot = sequence.active_slot;
             self.backpack = None;
             if self.visible {
-                if let Some(vfs) = vfs {
-                    self.ensure_active_ogfs_loaded(vfs);
+                let weapon = self.active_weapon();
+                let assets = self.backpack_draw_assets.as_ref().filter(|assets| {
+                    self.backpack_draw_key(weapon).as_ref() == Some(&assets.key)
+                });
+                if let Some(clip) = assets.and_then(|assets| assets.draw_sound.get()) {
+                    audio.cache_vfs_clip(clip.clone());
                 }
-                self.backpack_weapon_draw = vfs.and_then(|vfs| self.load_backpack_weapon_draw(vfs));
+                self.backpack_weapon_draw = assets.and_then(|assets| {
+                    assets.motions.get()?[usize::from(weapon.ammo_in_clip == 0)].clone()
+                });
                 self.state = WeaponState::Unholstering;
                 self.state_timer_sec = self.backpack_weapon_draw.as_ref().map_or_else(
                     || self.active_weapon().unholster_duration_sec,
@@ -1089,23 +1190,52 @@ impl HudWeaponController {
         opened
     }
 
-    fn load_backpack_weapon_draw(&self, vfs: &VirtualFileSystem) -> Option<BackpackWeaponDraw> {
-        let (config, section) = self.weapon_hud_config()?;
-        let show = (self.active_weapon().ammo_in_clip == 0)
-            .then(|| config.read_str(section, "anm_show_empty")).flatten()
-            .or_else(|| config.read_str(section, "anm_show"))?;
-        let mut fields = show.split(',').map(str::trim);
-        let hands_clip = fields.next()?;
-        let item_clip = fields.next().filter(|clip| !clip.is_empty()).unwrap_or(hands_clip);
-        let speed = fields.next().and_then(|value| value.parse().ok()).unwrap_or(1.0);
-        let load = |path: &str, clip: &str| HudShowMotion::load(vfs, self.cached_ogf(path)?, clip, speed);
-        let [right, left] = self.active_hands_ogfs();
-        let right_motion = load(&right, hands_clip)?;
-        (right_motion.duration() > 0.0).then(|| BackpackWeaponDraw {
-            right: right_motion,
-            left: (right != left).then(|| load(&left, hands_clip)).flatten(),
-            item: load(&self.active_weapon_ogf(), item_clip),
+    fn backpack_draw_key(&self, weapon: &WeaponSpec) -> Option<BackpackDrawKey> {
+        let (config, section) = self.weapon_hud_config_for(weapon)?;
+        let show = config.read_str(section, "anm_show").map(str::to_owned);
+        let show_empty = config.read_str(section, "anm_show_empty").map(str::to_owned);
+        (show.is_some() || show_empty.is_some()).then(|| BackpackDrawKey {
+            hands: self.hands_ogfs(weapon),
+            item: self.weapon_ogf(weapon),
+            show,
+            show_empty,
+            draw_sound: configured_sound(config, &weapon.section, "snd_draw"),
         })
+    }
+
+    pub(crate) fn prepare_backpack_weapon_draw(&mut self, vfs: &Arc<VirtualFileSystem>) {
+        let Some(sequence) = &self.backpack else { return };
+        if !self.visible {
+            return;
+        }
+        let Some(key) = self.backpack_draw_key(self.weapon_in_slot(sequence.active_slot)) else { return };
+        if self.backpack_draw_assets.as_ref().is_some_and(|assets| {
+            assets.key == key || assets.motions.get().is_none()
+        }) {
+            return;
+        }
+
+        let mut model = |path: &str| {
+            let asset = self.ensure_ogf_cached(vfs, path)?;
+            Some((asset.vpath.clone(), asset.model.skeleton.clone()?))
+        };
+        let [right, left] = &key.hands;
+        let right_model = model(right);
+        let left_model = (right != left).then(|| model(left)).flatten();
+        let item_model = model(&key.item);
+        let assets = Arc::new(BackpackDrawAssets {
+            key,
+            motions: OnceLock::new(),
+            draw_sound: OnceLock::new(),
+        });
+        let ready = assets.clone();
+        let vfs = vfs.clone();
+        // OMF lookups can search and decode many motion libraries. Keep them off the frame thread.
+        if std::thread::Builder::new().name("backpack-weapon-draw".into()).spawn(move || {
+            ready.load(&vfs, [right_model, left_model, item_model]);
+        }).is_ok() {
+            self.backpack_draw_assets = Some(assets);
+        }
     }
 
     fn collect_backpack_parts(
@@ -1113,7 +1243,7 @@ impl HudWeaponController {
     ) -> Vec<HudDrawPart> {
         let Some(sequence) = &self.backpack else { return Vec::new() };
         let Some((cue, alias)) = sequence.motion() else { return Vec::new() };
-        let config = &sequence.config;
+        let config = &sequence.assets.config;
         let section = &cue.section;
         let Some((hands_clip, item_clip)) = config.read_str(section, alias).and_then(|clips| {
             let mut clips = clips.split(',').map(str::trim);
@@ -1190,12 +1320,13 @@ impl HudWeaponController {
                 Some((motions, index))
             };
             let loaded = self.ensure_ogf_cached(vfs, path).and_then(|asset| {
+                let skeleton = asset.model.skeleton.as_ref()?;
                 if item {
-                    load_hud_motion(vfs, asset, &key.0, clip)
-                        .or_else(|| load_hud_motion(vfs, asset, &key.0, "idle"))
+                    load_hud_motion(vfs, skeleton, &key.0, clip)
+                        .or_else(|| load_hud_motion(vfs, skeleton, &key.0, "idle"))
                 } else {
                     addon_hands_motion().filter(|motion| sample_hud_pose(asset, motion, 0.0, false).is_some())
-                        .or_else(|| load_hud_motion(vfs, asset, &key.0, clip))
+                        .or_else(|| load_hud_motion(vfs, skeleton, &key.0, clip))
                 }
             });
             self.backpack_motions.insert(key.clone(), loaded);
@@ -1261,10 +1392,12 @@ impl HudWeaponController {
         let weapon_pose = item_show.as_ref().map(|(clip, pose)| (*clip, pose))
             .or_else(|| self.idle_pose(&weapon_key, true));
         self.append_ogf_parts(&weapon_key, weapon_transform, None, weapon_pose, &mut parts);
+        let hands_start = parts.len();
         self.append_hands([&right, &left], hands_transform, [right_pose, left_pose], &mut parts);
         if draw.is_some() {
-            for part in &mut parts {
-                part.transient = true;
+            for (index, part) in parts.iter_mut().enumerate() {
+                // A weapon following the animated hand anchor can still use its cached mesh.
+                part.transient = index >= hands_start || item_show.is_some();
             }
         }
 
