@@ -923,12 +923,12 @@ impl RenderBridge {
                 });
             }
         }
+        if let Some(vfs) = vfs {
+            self.ensure_inventory_atlas(vfs);
+        }
         let fallback = self.ui_font.as_ref().or_else(|| self.pause_fonts.values().find_map(Option::as_ref));
         let fonts = sections.map(|section| self.pause_fonts.get(section).and_then(Option::as_ref).or(fallback));
         renderer.clear_backbuffer([0.025, 0.032, 0.033, 1.0]);
-        if self.inventory_atlas.is_none() && let Some(vfs) = vfs {
-            self.inventory_atlas = Some(load_ui_texture_atlases_from_vfs(vfs).unwrap_or_default());
-        }
         menu.render(renderer, fonts, [width, height], single_player, vfs, self.inventory_atlas.as_ref(), cursor);
         self.ui_cursor_drawn = self.draw_ui_cursor(renderer, vfs, [width, height], cursor);
         renderer.ui_flush(width, height)
@@ -963,6 +963,38 @@ impl RenderBridge {
     pub(crate) fn reset_pause_fonts(&mut self) {
         self.pause_fonts.clear();
         self.inventory_atlas = None;
+    }
+
+    fn ensure_inventory_atlas(&mut self, vfs: &VirtualFileSystem) -> &UiTextureAtlasMap {
+        self.inventory_atlas.get_or_insert_with(|| {
+            load_ui_texture_atlases_from_vfs(vfs).unwrap_or_else(|_| {
+                let mut map = UiTextureAtlasMap::default();
+                if let Ok(doc) = load_xml_from_vfs(vfs, "configs/ui/textures_descr/ui_actor_menu.xml") {
+                    map.merge_doc(&doc);
+                }
+                map
+            })
+        })
+    }
+
+    pub(crate) fn preload_inventory_art(
+        &mut self,
+        renderer: &mut Dx12Renderer,
+        inventory: &InventoryManager,
+        vfs: &VirtualFileSystem,
+    ) -> WinResult<()> {
+        if !self.config.render_hud {
+            return Ok(());
+        }
+        let paths = inventory.panel_texture_paths(
+            renderer.width, renderer.height, self.ensure_inventory_atlas(vfs),
+        );
+        renderer.with_asset_uploads(|renderer| {
+            for path in paths {
+                let _ = load_vfs_texture(renderer, Some(vfs), &path);
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn load_render_profile(&mut self, profile: &str) {
@@ -1709,12 +1741,7 @@ impl RenderBridge {
                 }
                 self.ui_equipment_tex = try_load_vfs_texture(renderer, Some(vfs_ref), "textures\\ui\\ui_icon_equipment.dds");
                 self.ui_grid_tex = try_load_vfs_texture(renderer, Some(vfs_ref), "textures\\ui\\ui_grid.dds");
-                self.inventory_atlas = load_ui_texture_atlases_from_vfs(vfs_ref).ok().or_else(|| {
-                    let doc = load_xml_from_vfs(vfs_ref, "configs/ui/textures_descr/ui_actor_menu.xml").ok()?;
-                    let mut map = UiTextureAtlasMap::default();
-                    map.merge_doc(&doc);
-                    Some(map)
-                });
+                self.ensure_inventory_atlas(vfs_ref);
             }
             let font_ref = self.ui_font.as_ref();
 

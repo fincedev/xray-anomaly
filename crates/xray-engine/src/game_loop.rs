@@ -519,6 +519,11 @@ impl EngineRuntime {
                 vfs, self.inventory.actor_stats.community_index, &mut self.audio,
             );
         }
+        if let (Some(vfs), Some(renderer), Some(bridge)) = (&self.vfs, &mut self.renderer, &mut self.render_bridge)
+            && let Err(error) = bridge.preload_inventory_art(renderer, &self.inventory, vfs)
+        {
+            eprintln!("[inventory] Could not preload panel textures: {error}");
+        }
         let (mut pos, mut angles, hp) = if let Some(actor) = alife.host_actor()
             && actor.position != [0.0, 0.0, 0.0]
         {

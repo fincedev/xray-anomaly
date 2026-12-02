@@ -124,6 +124,41 @@ fn escape_pauses_the_level_and_options_apply_only_when_accepted() {
 }
 
 #[test]
+fn inventory_panel_art_is_uploaded_during_actor_load() {
+    let dir = make_temp_dir("inventory_preload");
+    let ui = dir.0.join("configs/ui");
+    let textures = dir.0.join("textures/ui");
+    fs::create_dir_all(ui.join("textures_descr")).unwrap();
+    fs::create_dir_all(&textures).unwrap();
+    fs::write(ui.join("ui_inventory.xml"), r#"<w>
+        <player x="600">
+            <background width="400" height="768"><texture>inventory_panel</texture></background>
+            <cont_bag x="20" y="80" width="350" height="620"/>
+        </player>
+        <equipment/>
+    </w>"#).unwrap();
+    fs::write(ui.join("textures_descr/ui_actor_menu.xml"), r#"<w>
+        <file name="ui/inventory_preload">
+            <texture id="inventory_panel" x="0" y="0" width="4" height="4"/>
+        </file>
+    </w>"#).unwrap();
+    fs::write(textures.join("inventory_preload.dds"), make_solid_4x4_rgba_dds()).unwrap();
+
+    let mut vfs = VirtualFileSystem::new();
+    vfs.mount_loose_dir(&dir.0);
+    let mut runtime = EngineRuntime::new(EngineConfig {
+        window: WindowConfig { visible: false, width: 1024, height: 768, ..Default::default() },
+        ..Default::default()
+    }, true).unwrap();
+    runtime.attach_vfs(Arc::new(vfs));
+    runtime.attach_alife(AlifeManager::default());
+
+    assert!(!runtime.inventory.open);
+    assert!(runtime.renderer.as_ref().unwrap()
+        .get_texture("textures\\ui\\inventory_preload.dds").is_some());
+}
+
+#[test]
 fn relative_mouse_turns_past_a_full_rotation_and_stops_in_ui() {
     let mut runtime = EngineRuntime::new(EngineConfig {
         window: WindowConfig { visible: false, ..Default::default() },

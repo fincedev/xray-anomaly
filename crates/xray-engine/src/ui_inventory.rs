@@ -13,7 +13,7 @@
 //! - Direct3D 12 `UiCanvas` immediate-mode rendering for the inventory modal, always-on HUD meters
 //!   (health, stamina, bleeding/radiation, active weapon ammo/quick-slots), and dialogue overlay.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::alife_manager::{AlifeManager, EntityRole};
@@ -1483,6 +1483,34 @@ impl InventoryManager {
     fn actor_community(&self) -> Option<&str> {
         let index = usize::try_from(self.actor_stats.community_index).ok()?;
         self.community_ids.get(index).map(String::as_str)
+    }
+
+    fn actor_portrait(&self) -> Option<&str> {
+        self.specific_profile.as_ref().and_then(|id| self.actor_profiles.get(id))
+            .or_else(|| self.actor_community().and_then(|id| self.actor_profiles.get(id)))
+            .or_else(|| self.actor_profiles.get(&self.actor_stats.profile_name))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn panel_texture_paths(&self, width: u32, height: u32, atlas: &UiTextureAtlasMap) -> BTreeSet<String> {
+        let layout = self.layout(width, height);
+        let mut paths = BTreeSet::new();
+        let mut add = |id: &str| {
+            if let Some(region) = atlas.get(id) {
+                paths.insert(region.dds_vpath());
+            }
+        };
+        for (_, texture) in &layout.backgrounds {
+            add(texture);
+        }
+        for (_, _, texture) in &layout.filter_buttons {
+            add(texture);
+            add(&format!("{texture}_e"));
+        }
+        if let (Some(icon), Some(_)) = (self.actor_portrait(), layout.portrait_rect) {
+            add(icon);
+        }
+        paths
     }
 
     pub fn layout(&self, width: u32, height: u32) -> InventoryLayout {
@@ -2984,10 +3012,7 @@ impl InventoryManager {
                 drawn += 1;
             }
             let community = self.actor_community();
-            let portrait = self.specific_profile.as_ref().and_then(|id| self.actor_profiles.get(id))
-                .or_else(|| community.and_then(|id| self.actor_profiles.get(id)))
-                .or_else(|| self.actor_profiles.get(&self.actor_stats.profile_name));
-            if let (Some(icon), Some(rect)) = (portrait, layout.portrait_rect) {
+            if let (Some(icon), Some(rect)) = (self.actor_portrait(), layout.portrait_rect) {
                 drawn += u32::from(draw_atlas_region(renderer, vfs, atlas, icon, rect));
             }
             if let Some(name) = &layout.name {
