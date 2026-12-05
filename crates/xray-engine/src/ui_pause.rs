@@ -12,6 +12,7 @@ use xray_render_dx12::Dx12Renderer;
 use xray_vfs::{VfsSource, VirtualFileSystem};
 
 use crate::input::{Action, EngineInput, MouseButton};
+use crate::render_bridge::SceneSettings;
 use crate::ui_inventory::UiFontResource;
 
 pub(crate) mod layout;
@@ -49,13 +50,53 @@ mod tests {
     }
 
     #[test]
+    fn advanced_graphics_preserve_profile_defaults_and_persist_edits() {
+        let path =
+            std::env::temp_dir().join(format!("xray-graphics-settings-{}.ltx", std::process::id()));
+        fs::write(&path, "[display]\nvsync = false\n").unwrap();
+        let mut defaults = MenuSettings::default();
+        defaults.scene.sunlight = false;
+        defaults.scene.grass_radius = 50;
+
+        let mut menu = PauseMenu::default();
+        let initial = menu.configure(defaults, Some(path.clone()));
+        assert_eq!(initial.scene, defaults.scene);
+        assert!(!initial.vsync);
+
+        menu.settings_tab = SettingsTab::Advanced;
+        Control::GrassDistance.adjust(&mut menu.pending, Some(0.0), 0.0);
+        assert_eq!(menu.pending.scene.grass_radius, 50);
+        Control::GrassDistance.adjust(&mut menu.pending, None, 1.0);
+        assert_eq!(menu.pending.scene.grass_radius, 70);
+        Control::GrassDensity.adjust(&mut menu.pending, Some(1.0), 0.0);
+        assert_eq!(menu.pending.scene.grass_density, 0.04);
+        menu.activate_setting(Control::Sunlight);
+        menu.activate_setting(Control::SunShafts);
+
+        let edited = menu.pending;
+        assert!(edited.scene.sunlight && edited.scene.volumetric_shafts);
+        edited.save(&path).unwrap();
+        assert_eq!(
+            MenuSettings::load(&path, MenuSettings::default()).unwrap(),
+            edited
+        );
+
+        menu.pending.master_volume = 0.5;
+        menu.activate_setting(Control::Reset);
+        assert_eq!(menu.pending.scene, initial.scene);
+        assert_eq!(menu.pending.master_volume, 0.5);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn saving_screen_mode_preserves_pending_and_saved_settings() {
-        let path = std::env::temp_dir().join(format!(
-            "xray-screen-mode-{}.ltx",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("xray-screen-mode-{}.ltx", std::process::id()));
         let defaults = MenuSettings::default();
-        let saved = MenuSettings { fov: 85.0, ..defaults };
+        let saved = MenuSettings {
+            fov: 85.0,
+            ..defaults
+        };
         saved.save(&path).unwrap();
 
         let mut menu = PauseMenu::default();
@@ -83,6 +124,7 @@ pub(crate) struct Extras {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MenuSettings {
     pub extras: Extras,
+    pub scene: SceneSettings,
     pub fov: f32,
     pub hud_fov: f32,
     pub visibility_scale: f32,
@@ -98,6 +140,7 @@ impl Default for MenuSettings {
                 backpack_animations: true,
                 item_picker: false,
             },
+            scene: SceneSettings::default(),
             fov: crate::camera::DEFAULT_FOV_DEG,
             hud_fov: xray_formats::camera::DEFAULT_HUD_FOV_FACTOR,
             visibility_scale: 1.0,
@@ -147,6 +190,30 @@ impl MenuSettings {
                 }
                 "vsync" => settings.vsync = boolean().unwrap_or(settings.vsync),
                 "borderless" => settings.borderless = boolean().unwrap_or(settings.borderless),
+                "geometry_lod" => {
+                    settings.scene.geometry_lod =
+                        number(0.1, 1.5).unwrap_or(settings.scene.geometry_lod);
+                }
+                "detail_radius" => {
+                    if let Ok(radius @ 0..=250) = value.trim().parse() {
+                        settings.scene.grass_radius = radius;
+                    }
+                }
+                "detail_density" => {
+                    settings.scene.grass_density =
+                        number(0.04, 1.0).unwrap_or(settings.scene.grass_density);
+                }
+                "detail_height" => {
+                    settings.scene.grass_height =
+                        number(0.5, 2.0).unwrap_or(settings.scene.grass_height);
+                }
+                "sunlight" => {
+                    settings.scene.sunlight = boolean().unwrap_or(settings.scene.sunlight)
+                }
+                "volumetric_shafts" => {
+                    settings.scene.volumetric_shafts =
+                        boolean().unwrap_or(settings.scene.volumetric_shafts);
+                }
                 _ => {}
             }
         }
@@ -159,7 +226,13 @@ impl MenuSettings {
         }
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
         let text = format!(
-            "[extras]\nbackpack_animations = {}\ninventory_item_picker = {}\n\n[display]\nfov = {}\nhud_fov = {}\nvisibility_scale = {}\nvsync = {}\nborderless = {}\n\n[sound]\nmaster_volume = {}\n",
+            concat!(
+                "[extras]\nbackpack_animations = {}\ninventory_item_picker = {}\n\n",
+                "[display]\nfov = {}\nhud_fov = {}\nvisibility_scale = {}\nvsync = {}\nborderless = {}\n\n",
+                "[graphics]\ngeometry_lod = {}\ndetail_radius = {}\ndetail_density = {}\ndetail_height = {}\n",
+                "sunlight = {}\nvolumetric_shafts = {}\n\n",
+                "[sound]\nmaster_volume = {}\n",
+            ),
             self.extras.backpack_animations,
             self.extras.item_picker,
             self.fov,
@@ -167,6 +240,12 @@ impl MenuSettings {
             self.visibility_scale,
             self.vsync,
             self.borderless,
+            self.scene.geometry_lod,
+            self.scene.grass_radius,
+            self.scene.grass_density,
+            self.scene.grass_height,
+            self.scene.sunlight,
+            self.scene.volumetric_shafts,
             self.master_volume,
         );
         let result = fs::write(&temporary, text).and_then(|()| fs::rename(&temporary, path));
@@ -536,6 +615,8 @@ impl PauseMenu {
             Control::Picker => self.pending.extras.item_picker ^= true,
             Control::ScreenMode => self.pending.borderless ^= true,
             Control::Vsync => self.pending.vsync ^= true,
+            Control::Sunlight => self.pending.scene.sunlight ^= true,
+            Control::SunShafts => self.pending.scene.volumetric_shafts ^= true,
             _ => {
                 control.adjust(&mut self.pending, None, 1.0);
             }

@@ -91,6 +91,30 @@ pub struct RenderBridgeConfig {
     pub sun_cascades: SunCascadeConfig,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SceneSettings {
+    pub geometry_lod: f32,
+    pub grass_radius: u32,
+    pub grass_density: f32,
+    pub grass_height: f32,
+    pub sunlight: bool,
+    pub volumetric_shafts: bool,
+}
+
+impl Default for SceneSettings {
+    fn default() -> Self {
+        let detail = DetailDecompressConfig::default();
+        Self {
+            geometry_lod: 0.75,
+            grass_radius: DETAIL_DEFAULT_RADIUS,
+            grass_density: detail.density,
+            grass_height: detail.detail_height,
+            sunlight: true,
+            volumetric_shafts: false,
+        }
+    }
+}
+
 impl Default for RenderBridgeConfig {
     fn default() -> Self {
         Self {
@@ -175,8 +199,7 @@ struct DetailPrototype {
 }
 
 struct LevelDetailState {
-    cache: DetailCacheGrid,
-    config: DetailDecompressConfig,
+    cache: Option<DetailCacheGrid>,
     prototypes: Vec<Option<DetailPrototype>>,
 }
 
@@ -343,7 +366,8 @@ pub struct RenderBridge {
     hud_light_config: LightTrackConfig,
     ambient_scale: f32,
     hemisphere_scale: f32,
-    sun_enabled: bool,
+    scene: SceneSettings,
+    detail_config: DetailDecompressConfig,
     hud_materials: Option<BTreeMap<String, HudMaterial>>,
     proxy_submeshes: Arc<[GpuOgfSubMesh]>,
     ui_font: Option<UiFontResource>,
@@ -351,7 +375,6 @@ pub struct RenderBridge {
     pause_fonts: BTreeMap<&'static str, Option<UiFontResource>>,
     native_tonemap: Option<TonemapParams>,
     native_middle_gray: [f32; 4],
-    geometry_lod: f32,
     inventory_fonts: BTreeMap<&'static str, UiFontResource>,
     ui_font_attempted: bool,
     ui_equipment_tex: Option<DescriptorIndex>,
@@ -383,6 +406,10 @@ impl RenderBridge {
 
         let default_cube_mesh = create_unit_actor_box_mesh(renderer)?;
 
+        let scene = SceneSettings {
+            volumetric_shafts: config.volumetric_shafts,
+            ..Default::default()
+        };
         Ok(Self {
             config,
             csm_atlas,
@@ -407,7 +434,8 @@ impl RenderBridge {
             hud_light_config: LightTrackConfig::default(),
             ambient_scale: 1.0,
             hemisphere_scale: 1.0,
-            sun_enabled: true,
+            scene,
+            detail_config: DetailDecompressConfig::default(),
             hud_materials: None,
             proxy_submeshes: Arc::from([GpuOgfSubMesh {
                 mesh_handle: default_cube_mesh,
@@ -420,7 +448,6 @@ impl RenderBridge {
             pause_fonts: BTreeMap::new(),
             native_tonemap: None,
             native_middle_gray: [1.0, 0.0, 1.0, 0.0],
-            geometry_lod: 0.75,
             inventory_fonts: BTreeMap::new(),
             ui_font_attempted: false,
             ui_equipment_tex: None,
@@ -613,10 +640,20 @@ impl RenderBridge {
         }
 
         // 3. Detail grass object meshes (`level.details`)
-        let (radius, detail_config) = load_detail_config(vfs);
+        if self.config.render_details && self.scene.grass_radius > 0 {
+            self.prepare_level_details(renderer, world, vfs)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_level_details(
+        &mut self,
+        renderer: &mut Dx12Renderer,
+        world: &LoadedWorld,
+        vfs: Option<&VirtualFileSystem>,
+    ) -> WinResult<()> {
         if let Some(details) = &world.details
             && world.cform.is_some()
-            && radius > 0
             && !details.objects.is_empty()
         {
             let mut prototypes = Vec::with_capacity(details.objects.len());
@@ -638,8 +675,7 @@ impl RenderBridge {
                 prototypes.push(prototype);
             }
             self.level_details = Some(LevelDetailState {
-                cache: DetailCacheGrid::new(details, radius),
-                config: detail_config,
+                cache: None,
                 prototypes,
             });
         }
@@ -1036,14 +1072,31 @@ impl RenderBridge {
         })
     }
 
+    pub(crate) fn scene_settings(&self) -> SceneSettings {
+        self.scene
+    }
+
+    pub(crate) fn set_scene_settings(&mut self, scene: SceneSettings) {
+        if let Some(details) = &mut self.level_details
+            && (scene.grass_radius, scene.grass_density, scene.grass_height)
+                != (self.scene.grass_radius, self.scene.grass_density, self.scene.grass_height)
+        {
+            details.cache = None;
+        }
+        self.scene = scene;
+    }
+
     pub(crate) fn load_render_profile(&mut self, profile: &str) {
         self.hud_texture_lod = 0;
         self.hud_textures.clear();
-        self.geometry_lod = 0.75;
+        self.detail_config = DetailDecompressConfig::default();
         self.ambient_scale = 1.0;
         self.hemisphere_scale = 1.0;
-        self.sun_enabled = true;
         self.hud_light_config = LightTrackConfig::default();
+        let mut scene = SceneSettings {
+            volumetric_shafts: self.config.volumetric_shafts,
+            ..Default::default()
+        };
         let mut tonemap = TonemapParams::default();
         let mut luminance = LuminanceConfig::default();
         let mut has_native_settings = false;
@@ -1051,7 +1104,17 @@ impl RenderBridge {
             let mut words = line.split_whitespace();
             let (Some(cvar), Some(value)) = (words.next(), words.next()) else { continue };
             if cvar == "r2_sun" {
-                self.sun_enabled = !matches!(value, "off" | "0");
+                scene.sunlight = !matches!(value, "off" | "0");
+                continue;
+            }
+            if cvar == "r2_sunshafts_mode" {
+                scene.volumetric_shafts = matches!(value, "volumetric" | "combined");
+                continue;
+            }
+            if cvar == "r__detail_radius" {
+                if let Ok(radius) = value.parse::<u32>() {
+                    scene.grass_radius = radius.min(250);
+                }
                 continue;
             }
             if cvar == "r2_tonemap" {
@@ -1072,7 +1135,19 @@ impl RenderBridge {
             let Ok(value) = value.parse::<f32>() else { continue };
             match cvar {
                 "r__geometry_lod" if (0.1..=1.5).contains(&value) => {
-                    self.geometry_lod = value;
+                    scene.geometry_lod = value;
+                    continue;
+                }
+                "r__detail_density" if value.is_finite() => {
+                    scene.grass_density = value.clamp(0.04, 1.0);
+                    continue;
+                }
+                "r__detail_height" if value.is_finite() => {
+                    scene.grass_height = value.clamp(0.5, 2.0);
+                    continue;
+                }
+                "ssfx_terrain_grass_slope" if value.is_finite() => {
+                    self.detail_config.terrain_grass_slope = value.clamp(0.0, 1.0);
                     continue;
                 }
                 "r2_sun_lumscale_amb" if (0.0..=3.0).contains(&value) => {
@@ -1119,6 +1194,7 @@ impl RenderBridge {
             has_native_settings = true;
         }
         self.native_tonemap = has_native_settings.then_some(tonemap);
+        self.set_scene_settings(scene);
         let amount = if luminance.tonemap_enabled { luminance.amount } else { 0.0 };
         self.native_middle_gray = [
             1.0 + (luminance.middle_gray - 1.0) * amount,
@@ -1355,6 +1431,13 @@ impl RenderBridge {
         {
             self.sync_world(renderer, w, vfs)?;
         }
+        if self.level_details.is_none()
+            && self.config.render_details
+            && self.scene.grass_radius > 0
+            && let Some(world) = world
+        {
+            self.prepare_level_details(renderer, world, vfs)?;
+        }
 
         let mut stats = FrameRenderStats::default();
         let cam_constants = camera.to_render_constants();
@@ -1369,7 +1452,7 @@ impl RenderBridge {
 
         let env = world.and_then(|w| w.weather.current_env.as_ref());
         let (sun_dir_to_surface, weather_sun_rgb, ambient_rgb) = extract_lighting_env(env);
-        let sun_rgb = if self.sun_enabled { weather_sun_rgb } else { [0.0; 3] };
+        let sun_rgb = if self.scene.sunlight { weather_sun_rgb } else { [0.0; 3] };
         let sun_pos = std::array::from_fn(|axis| {
             camera.position[axis] - sun_dir_to_surface[axis] * 500.0
         });
@@ -1384,7 +1467,7 @@ impl RenderBridge {
             self.csm_atlas.tile_size,
             CsmAtlasPacking::Row3x1,
             self.config.csm_blend_band,
-            self.config.volumetric_shafts,
+            self.scene.volumetric_shafts,
         )).flatten();
         let is_aiming_ads = hud_weapon.as_ref().is_some_and(|hw| hw.state == WeaponState::Aiming);
         let mut hud_draws = hud_weapon.as_deref_mut()
@@ -1459,7 +1542,7 @@ impl RenderBridge {
                 stats.gbuffer_dynamic_draws += 1;
             }
         }
-        if self.config.render_details && let Some(world) = world {
+        if self.config.render_details && self.scene.grass_radius > 0 && let Some(world) = world {
             stats.detail_instances_drawn = self.draw_level_details(
                 renderer, world, camera, &frustum, &vp_xray, ssa_discard,
                 env.map_or(0.35, |weather| weather.wind_direction),
@@ -1584,7 +1667,7 @@ impl RenderBridge {
             &light_params,
             &self.csm_atlas,
             stats.combine_light_count,
-            self.config.volumetric_shafts,
+            self.scene.volumetric_shafts,
         )?;
 
         // ---------------------------------------------------------------------
@@ -1926,7 +2009,7 @@ impl RenderBridge {
             renderer.width,
             renderer.height,
             camera.fov_deg,
-            self.geometry_lod,
+            self.scene.geometry_lod,
             DETAIL_DEFAULT_PS_SSA_DISCARD,
         )
     }
@@ -1948,11 +2031,17 @@ impl RenderBridge {
         };
         let position = camera.position;
         let (sx, sz) = LevelDetails::world_to_cache_center(position[0], position[2]);
+        let cache = state.cache.get_or_insert_with(|| DetailCacheGrid::new(details, self.scene.grass_radius));
+        let config = DetailDecompressConfig {
+            density: self.scene.grass_density,
+            detail_height: self.scene.grass_height,
+            ..self.detail_config
+        };
         // Monolith fills the initial grid, then decompresses up to seven new cells per update.
-        state.cache.update_cache_with_cform(
-            details, sx, sz, position, 7, &state.config, &cform.build_bvh(), cform, world.gamemtl.as_ref(),
+        cache.update_cache_with_cform(
+            details, sx, sz, position, 7, &config, &cform.build_bvh(), cform, world.gamemtl.as_ref(),
         );
-        let visible = state.cache.collect_visible(
+        let visible = cache.collect_visible(
             position, frustum, None, view_proj, renderer.frame_index as u32,
             &DetailVisibilityConfig {
                 ssa_discard,
@@ -1994,35 +2083,6 @@ impl RenderBridge {
         renderer.draw_gbuffer_details(&instances, &batches)?;
         Ok(instances.len() as u32)
     }
-}
-
-fn load_detail_config(vfs: Option<&VirtualFileSystem>) -> (u32, DetailDecompressConfig) {
-    let mut radius = DETAIL_DEFAULT_RADIUS;
-    let mut config = DetailDecompressConfig::default();
-    if let Some(commands) = vfs.and_then(|vfs| vfs.read_to_string_lossy("user.ltx").ok()) {
-        for line in commands.lines() {
-            let mut words = line.split_whitespace();
-            let (Some(command), Some(value)) = (words.next(), words.next()) else {
-                continue;
-            };
-            match command {
-                "r__detail_radius" => {
-                    if let Ok(value) = value.parse::<u32>() { radius = value.min(250); }
-                }
-                "r__detail_density" => {
-                    if let Ok(value) = value.parse::<f32>() { config.density = value.clamp(0.04, 1.0); }
-                }
-                "r__detail_height" => {
-                    if let Ok(value) = value.parse::<f32>() { config.detail_height = value.clamp(0.5, 2.0); }
-                }
-                "ssfx_terrain_grass_slope" => {
-                    if let Ok(value) = value.parse::<f32>() { config.terrain_grass_slope = value.clamp(0.0, 1.0); }
-                }
-                _ => {}
-            }
-        }
-    }
-    (radius, config)
 }
 
 fn model_search_paths(key: &str, level_dir: Option<&str>) -> impl Iterator<Item = String> {

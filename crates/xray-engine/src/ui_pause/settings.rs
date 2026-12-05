@@ -27,6 +27,12 @@ pub(super) enum Control {
     ScreenMode,
     Vsync,
     Visibility,
+    Geometry,
+    GrassDistance,
+    GrassDensity,
+    GrassHeight,
+    Sunlight,
+    SunShafts,
     Volume,
     Backpack,
     Picker,
@@ -43,7 +49,18 @@ impl SettingsTab {
             Self::Basic => &[
                 Basic, Advanced, Renderer, Monitor, Resolution, Fov, HudFov, ScreenMode,
             ],
-            Self::Advanced => &[Basic, Advanced, Vsync, Visibility],
+            Self::Advanced => &[
+                Basic,
+                Advanced,
+                Vsync,
+                Visibility,
+                Geometry,
+                GrassDistance,
+                GrassDensity,
+                GrassHeight,
+                Sunlight,
+                SunShafts,
+            ],
             Self::Sound => &[Volume],
             Self::Extras => &[Backpack, Picker],
         };
@@ -88,6 +105,7 @@ impl SettingsTab {
             Self::Advanced => {
                 settings.vsync = source.vsync;
                 settings.visibility_scale = source.visibility_scale;
+                settings.scene = source.scene;
             }
             Self::Sound => settings.master_volume = source.master_volume,
             Self::Extras => settings.extras = source.extras,
@@ -161,6 +179,12 @@ impl Control {
             Self::ScreenMode => ("ui_mm_video_basic_screen_mode", "Screen mode"),
             Self::Vsync => ("ui_mm_video_advanced_v_sync", "VSync"),
             Self::Visibility => ("ui_mm_video_advanced_vis_distance", "View distance"),
+            Self::Geometry => ("ui_mm_video_advanced_geometry_lod", "Object detail"),
+            Self::GrassDistance => ("ui_mm_video_advanced_detail_radius", "Grass distance"),
+            Self::GrassDensity => ("ui_mm_video_advanced_detail_density", "Grass density"),
+            Self::GrassHeight => ("ui_mm_video_advanced_detail_height", "Grass height"),
+            Self::Sunlight => ("ui_mm_video_advanced_sun", "Sunlight"),
+            Self::SunShafts => ("", "Volumetric sun shafts"),
             Self::Volume => ("", "Master volume"),
             Self::Backpack => ("", "Backpack animations"),
             Self::Picker => ("", "Inventory item picker"),
@@ -176,6 +200,10 @@ impl Control {
             Self::Fov => Some([5.0, 140.0, 1.0]),
             Self::HudFov => Some([0.1, 1.0, 0.01]),
             Self::Visibility => Some([0.4, 1.5, 0.1]),
+            Self::Geometry => Some([0.1, 1.5, 0.1]),
+            Self::GrassDistance => Some([50.0, 250.0, 20.0]),
+            Self::GrassDensity => Some([0.04, 1.0, 0.02]),
+            Self::GrassHeight => Some([0.5, 2.0, 0.1]),
             Self::Volume => Some([0.0, 1.0, 0.01]),
             _ => None,
         }
@@ -186,6 +214,10 @@ impl Control {
             Self::Fov => settings.fov,
             Self::HudFov => settings.hud_fov,
             Self::Visibility => settings.visibility_scale,
+            Self::Geometry => settings.scene.geometry_lod,
+            Self::GrassDistance => settings.scene.grass_radius as f32,
+            Self::GrassDensity => settings.scene.grass_density,
+            Self::GrassHeight => settings.scene.grass_height,
             Self::Volume => settings.master_volume,
             _ => 0.0,
         }
@@ -200,19 +232,37 @@ impl Control {
         let Some([min, max, step]) = self.slider() else {
             return false;
         };
+        let direction = if self == Self::GrassDensity {
+            -direction
+        } else {
+            direction
+        };
         let value = fraction.map_or_else(
             || self.slider_value(*settings) + step * direction,
-            |t| min + (max - min) * t.clamp(0.0, 1.0),
+            |t| min + (max - min) * self.track_fraction(t.clamp(0.0, 1.0)),
         );
-        let value = ((value / step).round() * step).clamp(min, max);
+        let value = (min + ((value - min) / step).round() * step).clamp(min, max);
         match self {
             Self::Fov => settings.fov = value,
             Self::HudFov => settings.hud_fov = value,
             Self::Visibility => settings.visibility_scale = value,
+            Self::Geometry => settings.scene.geometry_lod = value,
+            Self::GrassDistance => settings.scene.grass_radius = value as u32,
+            Self::GrassDensity => settings.scene.grass_density = value,
+            Self::GrassHeight => settings.scene.grass_height = value,
             Self::Volume => settings.master_volume = value,
             _ => unreachable!(),
         }
         true
+    }
+
+    fn track_fraction(self, fraction: f32) -> f32 {
+        // Anomaly inverts this track because the underlying value is sample spacing.
+        if self == Self::GrassDensity {
+            1.0 - fraction
+        } else {
+            fraction
+        }
     }
 
     pub fn slider_rect(self, layout: &OptionsLayout, row: Rect) -> Option<Rect> {
@@ -231,6 +281,8 @@ impl Control {
     fn checked(self, settings: MenuSettings) -> Option<bool> {
         match self {
             Self::Vsync => Some(settings.vsync),
+            Self::Sunlight => Some(settings.scene.sunlight),
+            Self::SunShafts => Some(settings.scene.volumetric_shafts),
             Self::Backpack => Some(settings.extras.backpack_animations),
             Self::Picker => Some(settings.extras.item_picker),
             _ => None,
@@ -346,14 +398,18 @@ pub(super) fn render(
                 let [x, y, w, h] = inset(rect, layout.track);
                 art.draw("ui_inGame2_opt_slider_bar_e", [x, y, w, h], None, [1.0; 4]);
                 let thumb = art.vp.screen_to_virtual_width(21.0 * art.vp.height / 768.0);
-                let x = x + (w - thumb) * ((value - min) / (max - min)).clamp(0.0, 1.0);
+                let fraction =
+                    control.track_fraction(((value - min) / (max - min)).clamp(0.0, 1.0));
+                let x = x + (w - thumb) * fraction;
                 art.draw(
                     "ui_inGame2_opt_slider_box_e",
                     [x, y, thumb, h],
                     None,
                     [1.0; 4],
                 );
-                let value = if control == Control::Fov {
+                let value = if control == Control::GrassDensity {
+                    format!("{:.0}%", fraction * 100.0)
+                } else if matches!(control, Control::Fov | Control::GrassDistance) {
                     format!("{value:.0}")
                 } else {
                     format!("{value:.2}")

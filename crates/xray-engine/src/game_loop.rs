@@ -277,6 +277,7 @@ impl EngineRuntime {
             hud_fov: self.hud_weapon.base_hud_fov_factor,
             visibility_scale: self.visibility_scale,
             vsync: self.config.vsync,
+            scene: self.render_bridge.as_ref().map(RenderBridge::scene_settings).unwrap_or_default(),
             ..Default::default()
         };
         let settings = self.pause_menu.configure(defaults, Some(path));
@@ -299,6 +300,9 @@ impl EngineRuntime {
         self.hud_weapon.base_hud_fov_factor = settings.hud_fov;
         self.visibility_scale = settings.visibility_scale;
         self.config.vsync = settings.vsync;
+        if let Some(bridge) = &mut self.render_bridge {
+            bridge.set_scene_settings(settings.scene);
+        }
         self.audio.set_master_volume(settings.master_volume);
         Ok(())
     }
