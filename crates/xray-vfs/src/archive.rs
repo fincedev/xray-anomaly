@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::lzhuf::{decompress_lzhuf, LzhufError};
 use crate::lzo::{decompress_lzo1x, LzoError};
 use crate::mmap::MappedFile;
+use crate::pack::PackIndex;
 
 /// Chunk ID flag bit indicating LZHuf (`_compressLZ`) compression on an X-Ray FS chunk.
 pub const CFS_COMPRESS_MARK: u32 = 1 << 31;
@@ -330,13 +331,23 @@ impl XRayArchive {
             return Err(VfsError::CorruptedData);
         }
 
-        let compressed_slice = &archive_data[entry.offset..end];
+        self.decode_entry(entry, &archive_data[entry.offset..end])
+    }
+
+    pub(crate) fn decode_entry(
+        &self,
+        entry: &ArchiveEntry,
+        stored: &[u8],
+    ) -> Result<Vec<u8>, VfsError> {
+        if stored.len() != entry.compressed_size as usize {
+            return Err(VfsError::CorruptedData);
+        }
         let mut output = vec![0u8; entry.uncompressed_size as usize];
 
         if entry.compressed_size == entry.uncompressed_size {
-            output.copy_from_slice(compressed_slice);
+            output.copy_from_slice(stored);
         } else {
-            let decompressed = decompress_lzo1x(compressed_slice, &mut output)
+            let decompressed = decompress_lzo1x(stored, &mut output)
                 .map_err(VfsError::DecompressionFailed)?;
 
             if decompressed != entry.uncompressed_size as usize {
@@ -344,16 +355,20 @@ impl XRayArchive {
             }
         }
 
-        let computed_crc = compute_crc32(&output);
-        if computed_crc != entry.crc {
-            return Err(VfsError::CrcMismatch {
-                expected: entry.crc,
-                computed: computed_crc,
-            });
-        }
-
+        verify_entry_crc(entry, &output)?;
         Ok(output)
     }
+}
+
+fn verify_entry_crc(entry: &ArchiveEntry, bytes: &[u8]) -> Result<(), VfsError> {
+    let computed_crc = compute_crc32(bytes);
+    if computed_crc != entry.crc {
+        return Err(VfsError::CrcMismatch {
+            expected: entry.crc,
+            computed: computed_crc,
+        });
+    }
+    Ok(())
 }
 
 fn decode_chunk_payload(slice: &[u8], compressed: bool) -> Result<Cow<'_, [u8]>, VfsError> {
@@ -381,11 +396,12 @@ impl ArchiveBacking {
     }
 }
 
-/// Memory-mapped or buffer-backed parsed X-Ray archive ready for lock-free concurrent reads.
+/// Memory-mapped or buffer-backed archive ready for concurrent reads.
 pub struct MountedArchive {
     pub name: String,
     pub backing: ArchiveBacking,
     pub archive: XRayArchive,
+    pack: Option<PackIndex>,
 }
 
 impl MountedArchive {
@@ -393,33 +409,45 @@ impl MountedArchive {
     pub fn open_mmap(path: impl AsRef<Path>) -> Result<Self, VfsError> {
         let path_ref = path.as_ref();
         let mapped = Arc::new(MappedFile::open(path_ref)?);
-        let archive = XRayArchive::parse(mapped.as_slice())?;
-        Ok(Self {
-            name: path_ref.to_string_lossy().into_owned(),
-            backing: ArchiveBacking::Mapped(mapped),
-            archive,
-        })
+        Self::new(path_ref.to_string_lossy().into_owned(), ArchiveBacking::Mapped(mapped))
     }
 
     /// Wrap an in-memory archive byte buffer.
     pub fn from_bytes(name: impl Into<String>, bytes: Vec<u8>) -> Result<Self, VfsError> {
-        let arc = Arc::new(bytes);
-        let archive = XRayArchive::parse(arc.as_slice())?;
-        Ok(Self {
-            name: name.into(),
-            backing: ArchiveBacking::Bytes(arc),
-            archive,
-        })
+        Self::new(name.into(), ArchiveBacking::Bytes(Arc::new(bytes)))
+    }
+
+    fn new(name: String, backing: ArchiveBacking) -> Result<Self, VfsError> {
+        let data = backing.as_slice();
+        let (pack, metadata) = if PackIndex::is_pack(data) {
+            let (pack, metadata) = PackIndex::open(data)?;
+            (Some(pack), metadata)
+        } else {
+            (None, data)
+        };
+        let archive = XRayArchive::parse(metadata)?;
+        Ok(Self { name, backing, archive, pack })
     }
 
     #[inline]
     pub fn read_entry(&self, entry: &ArchiveEntry) -> Result<Vec<u8>, VfsError> {
-        self.archive.read_entry(entry, self.backing.as_slice())
+        let data = self.backing.as_slice();
+        let Some(pack) = &self.pack else {
+            return self.archive.read_entry(entry, data);
+        };
+        let stored = pack.read(data, entry.offset, entry.compressed_size as usize)?;
+        if entry.compressed_size == entry.uncompressed_size {
+            verify_entry_crc(entry, &stored)?;
+            Ok(stored)
+        } else {
+            self.archive.decode_entry(entry, &stored)
+        }
     }
 
     #[inline]
     pub fn read_file(&self, file_path: &str) -> Result<Vec<u8>, VfsError> {
-        self.archive.read_file(file_path, self.backing.as_slice())
+        let entry = self.archive.get_entry(file_path).ok_or(VfsError::FileNotFound)?;
+        self.read_entry(entry)
     }
 }
 

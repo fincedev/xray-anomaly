@@ -10,6 +10,7 @@ pub mod archive;
 pub mod lzhuf;
 pub mod lzo;
 pub mod mmap;
+pub mod pack;
 pub mod vfs;
 
 pub use archive::{

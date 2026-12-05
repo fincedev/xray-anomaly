@@ -340,8 +340,8 @@ impl VirtualFileSystem {
 
     /// Stream and verify/decompress a batch of virtual paths in parallel across worker threads.
     ///
-    /// Preserves request order in the returned vector. Safe without locking because mounted
-    /// archives are immutable read-only memory mappings after mount time.
+    /// Preserves request order in the returned vector. Mounted archive data is immutable,
+    /// and packed archives share a bounded block cache for repeated reads.
     pub fn read_batch<'a>(&self, paths: &[&'a str]) -> Vec<(&'a str, Result<Vec<u8>, VfsError>)> {
         if paths.is_empty() {
             return Vec::new();
@@ -529,6 +529,49 @@ mod tests {
             normalize_virtual_path("$unknown_alias$/foo.ltx"),
             Err(VfsError::InvalidPath(_))
         ));
+    }
+
+    #[test]
+    fn packed_archives_preserve_assets_and_loose_overrides() {
+        use crate::pack::{Packing, write_pack};
+        use std::io::Cursor;
+
+        let root = temp_dir("packed");
+        let loose = root.join("gamedata").join("configs");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::write(loose.join("settings.ltx"), b"user override").unwrap();
+
+        let mut texture = vec![0u8; 128 + 1024 * 8];
+        texture[..4].copy_from_slice(b"DDS ");
+        texture[84..88].copy_from_slice(b"DXT1");
+        for (i, block) in texture[128..].chunks_exact_mut(8).enumerate() {
+            block[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            block[4..].copy_from_slice(b"abcd");
+        }
+        let archive = MountedArchive::from_bytes(
+            "source",
+            build_synthetic_db(&[
+                ("textures\\test.dds", &texture, false),
+                ("configs\\settings.ltx", b"stock settings", true),
+            ]),
+        )
+        .unwrap();
+
+        for packing in [Packing::Zstd, Packing::Lzma2, Packing::Textures] {
+            let path = root.join("base.db0");
+            let mut output = Cursor::new(Vec::new());
+            write_pack(&archive, &mut output, packing).unwrap();
+            std::fs::write(&path, output.into_inner()).unwrap();
+
+            let vfs = VirtualFileSystem::mount_game_root(&root).unwrap();
+            assert_eq!(vfs.read_bytes("textures/test.dds").unwrap(), texture);
+            assert_eq!(vfs.read_bytes("configs/settings.ltx").unwrap(), b"user override");
+            assert_eq!(
+                vfs.archives()[0].read_file("configs/settings.ltx").unwrap(),
+                b"stock settings",
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
