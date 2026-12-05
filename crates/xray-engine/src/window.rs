@@ -14,7 +14,7 @@ use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWIN
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, IsIconic, PeekMessageW, PostQuitMessage,
-    LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, MSG,
     PM_REMOVE, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -153,6 +153,10 @@ impl EngineWindow {
         // Register window class once
         static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
         if !CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
+            // winresource's set_icon embeds the executable icon at resource ID 1.
+            let icon_resource = windows::core::PCWSTR(1usize as *const u16);
+            let icon = unsafe { LoadIconW(Some(instance.into()), icon_resource) }
+                .unwrap_or_default();
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -160,7 +164,7 @@ impl EngineWindow {
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: instance.into(),
-                hIcon: Default::default(),
+                hIcon: icon,
                 hCursor: arrow,
                 hbrBackground: Default::default(),
                 lpszMenuName: windows::core::PCWSTR::null(),
