@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWIN
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, IsIconic, PeekMessageW, PostQuitMessage,
-    LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetCursorPos, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, MSG,
     PM_REMOVE, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -138,6 +138,17 @@ pub(crate) enum CursorMode {
     Hidden,
     System,
     Drawn,
+    Menu { drawn: bool, acceleration: bool },
+}
+
+impl CursorMode {
+    fn has_pointer(self) -> bool {
+        matches!(self, Self::System | Self::Drawn | Self::Menu { .. })
+    }
+
+    fn raw_menu(self) -> bool {
+        matches!(self, Self::Menu { acceleration: false, .. })
+    }
 }
 
 struct WindowInternalState {
@@ -179,7 +190,8 @@ impl WindowInternalState {
     }
 
     fn set_client_cursor(&self, hwnd: HWND) {
-        let arrow = self.cursor_mode.get() == CursorMode::System || unsafe { GetForegroundWindow() != hwnd };
+        let arrow = matches!(self.cursor_mode.get(), CursorMode::System | CursorMode::Menu { drawn: false, .. })
+            || unsafe { GetForegroundWindow() != hwnd };
         unsafe { SetCursor(arrow.then_some(self.arrow)); }
     }
 }
@@ -437,19 +449,48 @@ impl EngineWindow {
         }
         let mut pointer = POINT::default();
         unsafe {
-            if GetCursorPos(&mut pointer).is_ok() && WindowFromPoint(pointer) == self.hwnd
-                && ScreenToClient(self.hwnd, &mut pointer).as_bool()
-                && (0..self.width as i32).contains(&pointer.x)
-                && (0..self.height as i32).contains(&pointer.y)
-            {
-                if matches!(mode, CursorMode::System | CursorMode::Drawn)
-                    && !matches!(previous, CursorMode::System | CursorMode::Drawn)
-                {
-                    input.sync_mouse_position(pointer.x as f32, pointer.y as f32);
-                }
+            if GetCursorPos(&mut pointer).is_err() {
+                return;
+            }
+            let over_window = WindowFromPoint(pointer) == self.hwnd;
+            if !ScreenToClient(self.hwnd, &mut pointer).as_bool() {
+                return;
+            }
+            if mode.has_pointer() && !previous.has_pointer() {
+                input.sync_mouse_position(pointer.x as f32, pointer.y as f32);
+            }
+            if over_window && (0..self.width as i32).contains(&pointer.x)
+                && (0..self.height as i32).contains(&pointer.y) {
                 self.state.set_client_cursor(self.hwnd);
             }
         }
+    }
+
+    // Correct the native cursor as well so clicks, the system cursor fallback, and
+    // the drawn cursor all use the same point. Once outside, let Windows move it.
+    fn update_pointer(&self, input: &mut EngineInput, raw_delta: Option<(f32, f32)>) {
+        let mut pointer = POINT::default();
+        if unsafe { GetCursorPos(&mut pointer) }.is_err()
+            || !unsafe { ScreenToClient(self.hwnd, &mut pointer) }.as_bool()
+        {
+            return;
+        }
+        if let Some(mut target) = raw_delta.and_then(|delta| {
+            raw_menu_target(input.mouse_position(), delta, [self.width, self.height])
+        })
+            && target != pointer
+            && unsafe { ClientToScreen(self.hwnd, &mut target) }.as_bool()
+            && self.is_foreground()
+            && unsafe { SetCursorPos(target.x, target.y) }.is_ok()
+        {
+            // Windows can limit the position at a screen edge or an active clip rectangle.
+            if unsafe { GetCursorPos(&mut target) }.is_ok()
+                && unsafe { ScreenToClient(self.hwnd, &mut target) }.as_bool()
+            {
+                pointer = target;
+            }
+        }
+        input.on_mouse_move(pointer.x as f32, pointer.y as f32);
     }
 
     /// Pump Windows event queue and dispatch to `EngineInput`
@@ -472,7 +513,11 @@ impl EngineWindow {
             }
         }
 
-        // Drain collected events from window proc
+        // Raw input replaces the Windows position only on frames with relative motion.
+        let mode = self.state.cursor_mode.get();
+        let raw_menu = mode.raw_menu() && self.is_foreground();
+        let mut raw_delta = None;
+        let mut resync_pointer = false;
         let mut events_guard = self.state.events.lock().unwrap();
         for event in events_guard.drain(..) {
             match event {
@@ -480,6 +525,7 @@ impl EngineWindow {
                     if width > 0 && height > 0 {
                         self.width = width;
                         self.height = height;
+                        resync_pointer = true;
                     }
                 }
                 WindowEvent::CloseRequested => {
@@ -492,11 +538,17 @@ impl EngineWindow {
                     input.on_key_up(vk);
                 }
                 WindowEvent::MouseMove { x, y } => {
-                    input.on_mouse_move(x, y);
+                    if !raw_menu {
+                        input.on_mouse_move(x, y);
+                    }
                 }
                 WindowEvent::MouseDelta { dx, dy } => {
                     if input.is_cursor_locked() {
                         input.on_mouse_delta(dx, dy);
+                    } else if raw_menu {
+                        let (x, y) = raw_delta.get_or_insert((0.0, 0.0));
+                        *x += dx;
+                        *y += dy;
                     }
                 }
                 WindowEvent::MouseDown { button } => {
@@ -508,23 +560,42 @@ impl EngineWindow {
                 WindowEvent::MouseWheel { delta } => {
                     input.on_mouse_wheel(delta);
                 }
-                WindowEvent::FocusChanged(false) => input.release_on_focus_loss(),
-                WindowEvent::FocusChanged(true) => {}
+                WindowEvent::FocusChanged(focused) => {
+                    resync_pointer = true;
+                    if !focused {
+                        input.release_on_focus_loss();
+                    }
+                }
             }
         }
+        drop(events_guard);
 
-        // WM_MOUSEMOVE stops at the client boundary. Keep the UI pointer in sync when it leaves.
-        if matches!(self.state.cursor_mode.get(), CursorMode::System | CursorMode::Drawn)
-            && self.is_foreground()
-        {
-            let mut pointer = POINT::default();
-            if unsafe { GetCursorPos(&mut pointer).is_ok() && ScreenToClient(self.hwnd, &mut pointer).as_bool() } {
-                input.on_mouse_move(pointer.x as f32, pointer.y as f32);
-            }
+        if mode.has_pointer() && self.is_foreground() {
+            self.update_pointer(input, if resync_pointer { None } else { raw_delta });
         }
 
         !self.is_closed()
     }
+}
+
+fn raw_menu_target((x, y): (f32, f32), (dx, dy): (f32, f32), [width, height]: [u32; 2]) -> Option<POINT> {
+    ((0.0..width as f32).contains(&x) && (0.0..height as f32).contains(&y))
+        .then_some(POINT { x: (x + dx).round() as i32, y: (y + dy).round() as i32 })
+}
+
+#[cfg(test)]
+#[test]
+fn raw_menu_moves_one_pixel_per_count_and_can_leave_the_client() {
+    let size = [1024, 576];
+    let start = (100.0, 150.0);
+    let fast = raw_menu_target(start, (100.0, -20.0), size).unwrap();
+    let first = raw_menu_target(start, (70.0, -10.0), size).unwrap();
+    let second = raw_menu_target((first.x as f32, first.y as f32), (30.0, -10.0), size).unwrap();
+    assert_eq!(fast, POINT { x: 200, y: 130 });
+    assert_eq!(fast, second);
+    assert_eq!(raw_menu_target((1020.0, 30.0), (20.0, 0.0), size), Some(POINT { x: 1040, y: 30 }));
+    assert!(raw_menu_target((1040.0, 30.0), (20.0, 0.0), size).is_none());
+    assert_eq!(raw_menu_target(start, (0.0, 0.0), size), Some(POINT { x: 100, y: 150 }));
 }
 
 impl Drop for EngineWindow {
@@ -584,7 +655,7 @@ unsafe extern "system" fn wnd_proc(
                 guard.push(WindowEvent::KeyUp { vk });
                 return LRESULT(0);
             }
-            WM_INPUT if state.cursor_mode.get() == CursorMode::Captured => {
+            WM_INPUT if state.cursor_mode.get() == CursorMode::Captured || state.cursor_mode.get().raw_menu() => {
                 let mut packet = RAWINPUT::default();
                 let mut size = size_of::<RAWINPUT>() as u32;
                 let read = unsafe { GetRawInputData(

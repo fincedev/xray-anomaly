@@ -99,10 +99,13 @@ fn escape_pauses_the_level_and_options_apply_only_when_accepted() {
     key(&mut runtime, next);
     key(&mut runtime, select); // Change item picker
     key(&mut runtime, next);
+    key(&mut runtime, select); // Enable menu mouse acceleration
+    key(&mut runtime, next);
     key(&mut runtime, select); // Accept
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.contains("backpack_animations = false"));
     assert!(text.contains("inventory_item_picker = true"));
+    assert!(text.contains("menu_mouse_acceleration = true"));
     assert_eq!(runtime.elapsed_sec, game_time);
     assert_eq!(runtime.camera.position, position);
 

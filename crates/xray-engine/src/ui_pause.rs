@@ -54,6 +54,26 @@ mod tests {
     }
 
     #[test]
+    fn menu_mouse_acceleration_is_opt_in_and_persists() {
+        let path = std::env::temp_dir().join(format!("xray-menu-acceleration-{}.ltx", std::process::id()));
+        fs::write(&path, "[extras]\ninventory_item_picker = true\n").unwrap();
+        let mut menu = PauseMenu::default();
+        menu.configure(MenuSettings::default(), Some(path.clone()));
+        assert!(!menu.settings().extras.menu_mouse_acceleration);
+
+        menu.settings_tab = SettingsTab::Extras;
+        menu.activate_setting(Control::MenuMouseAcceleration);
+        menu.save_settings().unwrap();
+        let saved = MenuSettings::load(&path, MenuSettings::default()).unwrap();
+        assert!(saved.extras.menu_mouse_acceleration);
+        assert!(saved.extras.item_picker);
+
+        menu.activate_setting(Control::Default);
+        assert!(!menu.pending.extras.menu_mouse_acceleration);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn advanced_graphics_preserve_profile_defaults_and_persist_edits() {
         let path =
             std::env::temp_dir().join(format!("xray-graphics-settings-{}.ltx", std::process::id()));
@@ -129,6 +149,7 @@ mod tests {
 pub(crate) struct Extras {
     pub backpack_animations: bool,
     pub item_picker: bool,
+    pub menu_mouse_acceleration: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -152,6 +173,7 @@ impl Default for MenuSettings {
             extras: Extras {
                 backpack_animations: true,
                 item_picker: false,
+                menu_mouse_acceleration: false,
             },
             scene: SceneSettings::default(),
             live: LiveOptions::default(),
@@ -194,6 +216,10 @@ impl MenuSettings {
                 }
                 "inventory_item_picker" => {
                     settings.extras.item_picker = boolean().unwrap_or(settings.extras.item_picker)
+                }
+                "menu_mouse_acceleration" => {
+                    settings.extras.menu_mouse_acceleration =
+                        boolean().unwrap_or(settings.extras.menu_mouse_acceleration);
                 }
                 "fov" => settings.fov = number(5.0, 140.0).unwrap_or(settings.fov),
                 "hud_fov" => settings.hud_fov = number(0.1, 1.0).unwrap_or(settings.hud_fov),
@@ -252,7 +278,7 @@ impl MenuSettings {
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut text = format!(
             concat!(
-                "[extras]\nbackpack_animations = {}\ninventory_item_picker = {}\n\n",
+                "[extras]\nbackpack_animations = {}\ninventory_item_picker = {}\nmenu_mouse_acceleration = {}\n\n",
                 "[display]\nfov = {}\nhud_fov = {}\nvisibility_scale = {}\nvsync = {}\nborderless = {}\nmonitor = {}\nresolution = {}x{}\n\n",
                 "[graphics]\ngeometry_lod = {}\ndetail_radius = {}\ndetail_density = {}\ndetail_height = {}\n",
                 "sunlight = {}\nvolumetric_shafts = {}\n\n",
@@ -260,6 +286,7 @@ impl MenuSettings {
             ),
             self.extras.backpack_animations,
             self.extras.item_picker,
+            self.extras.menu_mouse_acceleration,
             self.fov,
             self.hud_fov,
             self.visibility_scale,
@@ -671,6 +698,7 @@ impl PauseMenu {
             Control::Extras => self.settings_tab = SettingsTab::Extras,
             Control::Backpack => self.pending.extras.backpack_animations ^= true,
             Control::Picker => self.pending.extras.item_picker ^= true,
+            Control::MenuMouseAcceleration => self.pending.extras.menu_mouse_acceleration ^= true,
             Control::ScreenMode => self.pending.borderless ^= true,
             Control::Monitor | Control::Resolution => { self.adjust_choice(control, 1); }
             Control::Vsync => self.pending.vsync ^= true,

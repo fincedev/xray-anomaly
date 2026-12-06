@@ -283,6 +283,7 @@ impl EngineRuntime {
             extras: Extras {
                 backpack_animations: true,
                 item_picker: self.inventory.item_picker_enabled(),
+                menu_mouse_acceleration: false,
             },
             fov: self.hud_weapon.base_world_fov_deg,
             hud_fov: self.hud_weapon.base_hud_fov_factor,
@@ -343,17 +344,18 @@ impl EngineRuntime {
     }
 
     fn sync_cursor(&mut self) {
-        let pointer_visible = self.pause_menu.is_open()
-            || (!self.hud_weapon.backpack_blocks_input()
-                && (self.inventory.is_modal_open() || self.pda.open || self.level_transition.is_modal_open()));
+        let drawn = self.render_bridge.as_ref().is_some_and(|bridge| bridge.ui_cursor_drawn);
         let mode = if self.level_transition.is_loading() {
             CursorMode::Hidden
-        } else if pointer_visible {
-            if self.render_bridge.as_ref().is_some_and(|bridge| bridge.ui_cursor_drawn) {
-                CursorMode::Drawn
-            } else {
-                CursorMode::System
+        } else if self.pause_menu.is_open() {
+            CursorMode::Menu {
+                drawn,
+                acceleration: self.pause_menu.settings().extras.menu_mouse_acceleration,
             }
+        } else if !self.hud_weapon.backpack_blocks_input()
+            && (self.inventory.is_modal_open() || self.pda.open || self.level_transition.is_modal_open())
+        {
+            if drawn { CursorMode::Drawn } else { CursorMode::System }
         } else {
             CursorMode::Captured
         };
@@ -889,6 +891,7 @@ impl EngineRuntime {
                         }
                         self.pause_menu.settings_failed();
                     }
+                    self.sync_cursor();
                     return Ok(true);
                 }
                 MenuOutcome::Start(save) => {

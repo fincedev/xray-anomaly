@@ -1,7 +1,7 @@
 use xray_formats::vfs_bridge::load_xml_from_vfs;
 use xray_vfs::VirtualFileSystem;
 
-use super::settings::Control;
+use super::settings::{Control, EXTRA_CONTROLS};
 
 pub(super) const OPTION_SCRIPT: &str = "scripts/ui_options.script";
 
@@ -140,7 +140,7 @@ impl Catalog {
             id: "extras".to_owned(),
             parent: None,
             header: None,
-            rows: vec![Control::Backpack, Control::Picker],
+            rows: EXTRA_CONTROLS.to_vec(),
         });
         Some(catalog)
     }

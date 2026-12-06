@@ -57,11 +57,14 @@ pub(super) enum Control {
     WindSound,
     Backpack,
     Picker,
+    MenuMouseAcceleration,
     Apply,
     Reset,
     Default,
     Cancel,
 }
+
+pub(super) const EXTRA_CONTROLS: &[Control] = &[Control::Backpack, Control::Picker, Control::MenuMouseAcceleration];
 
 impl SettingsTab {
     pub fn controls(self) -> impl Iterator<Item = Control> {
@@ -83,7 +86,7 @@ impl SettingsTab {
                 SunShafts,
             ],
             Self::Sound => &[Volume],
-            Self::Extras => &[Backpack, Picker],
+            Self::Extras => EXTRA_CONTROLS,
         };
         [Visual, Sound, Extras]
             .into_iter()
@@ -237,6 +240,7 @@ impl Control {
             Self::WindSound => ("ui_mm_sound_environment_wind_sound", "Wind sound"),
             Self::Backpack => ("", "Backpack animations"),
             Self::Picker => ("", "Inventory item picker"),
+            Self::MenuMouseAcceleration => ("", "Menu mouse acceleration"),
             Self::Apply => ("", "Apply"),
             Self::Reset => ("", "Reset"),
             Self::Default => ("", "Default"),
@@ -364,6 +368,7 @@ impl Control {
             Self::SunShafts => Some(settings.scene.volumetric_shafts),
             Self::Backpack => Some(settings.extras.backpack_animations),
             Self::Picker => Some(settings.extras.item_picker),
+            Self::MenuMouseAcceleration => Some(settings.extras.menu_mouse_acceleration),
             Self::Crosshair => Some(settings.live.draw_crosshair),
             Self::DrawHud => Some(settings.live.draw_hud),
             Self::DrawWeapon => Some(settings.live.draw_weapon),
@@ -413,6 +418,9 @@ impl Control {
                 settings.extras.backpack_animations = source.extras.backpack_animations
             }
             Self::Picker => settings.extras.item_picker = source.extras.item_picker,
+            Self::MenuMouseAcceleration => {
+                settings.extras.menu_mouse_acceleration = source.extras.menu_mouse_acceleration;
+            }
             _ => {}
         }
     }
