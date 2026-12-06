@@ -6,9 +6,11 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use windows::core::w;
+use windows::core::{BOOL, PCWSTR, w};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, DEVMODEW, ENUM_DISPLAY_SETTINGS_MODE,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR,
+    MonitorFromWindow, ScreenToClient, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -59,6 +61,60 @@ impl Default for WindowConfig {
             height: 720,
             visible: true,
         }
+    }
+}
+
+pub(crate) struct Monitor {
+    pub id: u32,
+    pub primary: bool,
+    pub desktop: [u32; 2],
+    work: RECT,
+    device: [u16; 32],
+}
+
+impl Monitor {
+    pub fn available() -> Vec<Self> {
+        unsafe extern "system" fn collect(handle: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+            let monitors = unsafe { &mut *(data.0 as *mut Vec<Monitor>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) }.as_bool() {
+                let bounds = info.monitorInfo.rcMonitor;
+                let name = String::from_utf16_lossy(&info.szDevice);
+                let id = name.trim_end_matches('\0').rsplit("DISPLAY").next()
+                    .and_then(|number| number.parse::<u32>().ok());
+                if let Some(id) = id {
+                    monitors.push(Monitor {
+                        id, primary: info.monitorInfo.dwFlags & 1 != 0,
+                        desktop: [(bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32],
+                        work: info.monitorInfo.rcWork, device: info.szDevice,
+                    });
+                }
+            }
+            true.into()
+        }
+        let mut monitors: Vec<Self> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM((&mut monitors as *mut Vec<Self>) as isize));
+        }
+        monitors.sort_unstable_by_key(|monitor| monitor.id);
+        monitors
+    }
+
+    pub fn resolutions(&self) -> Vec<[u32; 2]> {
+        let mut sizes = vec![self.desktop];
+        for index in 0.. {
+            let mut info = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if !unsafe { EnumDisplaySettingsW(PCWSTR(self.device.as_ptr()), ENUM_DISPLAY_SETTINGS_MODE(index), &mut info) }.as_bool() {
+                break;
+            }
+            if info.dmPelsWidth >= 640 && info.dmPelsHeight >= 480 {
+                sizes.push([info.dmPelsWidth, info.dmPelsHeight]);
+            }
+        }
+        sizes.sort_unstable();
+        sizes.dedup();
+        sizes
     }
 }
 
@@ -139,12 +195,13 @@ pub struct EngineWindow {
 impl EngineWindow {
     /// Create and display a native Win32 engine window
     pub fn new(config: &WindowConfig) -> Result<Self, windows::core::Error> {
-        Self::new_with_screen_mode(config, false)
+        Self::new_with_screen_mode(config, false, 0)
     }
 
     pub(crate) fn new_with_screen_mode(
         config: &WindowConfig,
         borderless: bool,
+        monitor: u32,
     ) -> Result<Self, windows::core::Error> {
         let instance = unsafe { GetModuleHandleW(None)? };
         let arrow = unsafe { LoadCursorW(None, IDC_ARROW)? };
@@ -242,6 +299,9 @@ impl EngineWindow {
             unsafe { RegisterRawInputDevices(&[RAWINPUTDEVICE {
                 usUsagePage: 0x01, usUsage: 0x02, hwndTarget: hwnd, ..Default::default()
             }], size_of::<RAWINPUTDEVICE>() as u32)?; }
+            if monitor > 0 {
+                window.place_windowed(monitor, [config.width, config.height])?;
+            }
             if borderless {
                 window.toggle_fullscreen()?;
                 if let Some((_, placement)) = &mut window.windowed {
@@ -286,6 +346,39 @@ impl EngineWindow {
 
     pub(crate) fn is_borderless(&self) -> bool {
         self.windowed.is_some()
+    }
+
+    pub(crate) fn apply_display(&mut self, borderless: bool, monitor: u32, size: [u32; 2]) -> windows::core::Result<()> {
+        if self.is_borderless() {
+            self.toggle_fullscreen()?;
+        }
+        self.place_windowed(monitor, size)?;
+        if borderless {
+            self.toggle_fullscreen()?;
+        }
+        Ok(())
+    }
+
+    fn place_windowed(&mut self, monitor: u32, size: [u32; 2]) -> windows::core::Result<()> {
+        let mut rect = RECT { right: size[0] as i32, bottom: size[1] as i32, ..Default::default() };
+        unsafe { AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW)?; }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let output = (monitor > 0).then(Monitor::available).into_iter().flatten().find(|output| output.id == monitor);
+        let (x, y, flags) = if let Some(output) = output {
+            let x = output.work.left + ((output.work.right - output.work.left - width) / 2).max(0);
+            let y = output.work.top + ((output.work.bottom - output.work.top - height) / 2).max(0);
+            (x, y, SWP_NOACTIVATE | SWP_NOZORDER)
+        } else {
+            (0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE)
+        };
+        unsafe {
+            SetWindowPos(self.hwnd, None, x, y, width, height, flags)?;
+            GetClientRect(self.hwnd, &mut rect)?;
+        }
+        self.width = rect.right.max(1) as u32;
+        self.height = rect.bottom.max(1) as u32;
+        Ok(())
     }
 
     /// Toggle borderless fullscreen on this window's current monitor.

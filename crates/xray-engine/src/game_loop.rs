@@ -17,7 +17,7 @@ use crate::render_bridge::{HudOverlayState, RenderBridge, RenderBridgeConfig};
 use crate::timer::EngineTimer;
 use crate::ui_inventory::{InventoryManager, ItemGridIndex};
 use crate::ui_pda::PdaManager;
-use crate::ui_pause::{Extras, MenuOutcome, MenuSettings, PauseMenu};
+use crate::ui_pause::{Extras, LiveOptions, MenuOutcome, MenuSettings, PauseMenu};
 use crate::window::{CursorMode, EngineWindow, WindowConfig};
 use crate::world_loader::{LevelLoadConfig, LoadedWorld, WorldLoader};
 use xray_audio::{AudioListener, AudioManager, AudioManagerConfig};
@@ -126,6 +126,9 @@ pub struct EngineRuntime {
     pub running: bool,
     pause_menu: PauseMenu,
     backpack_animations: bool,
+    live_options: LiveOptions,
+    profile_options: LiveOptions,
+    display_selection: (u32, [u32; 2]),
     visibility_scale: f32,
     camera_eye_height: f32,
 }
@@ -146,10 +149,14 @@ impl EngineRuntime {
         init_renderer: bool,
         preferences: Option<&std::path::Path>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let borderless = preferences
+        let startup = preferences
             .and_then(|path| MenuSettings::load(path, MenuSettings::default()).ok())
-            .is_some_and(|settings| settings.borderless);
-        let window = EngineWindow::new_with_screen_mode(&config.window, borderless)?;
+            .unwrap_or_default();
+        let mut window_config = config.window.clone();
+        if startup.resolution != [0, 0] {
+            [window_config.width, window_config.height] = startup.resolution;
+        }
+        let window = EngineWindow::new_with_screen_mode(&window_config, startup.borderless, startup.monitor)?;
         let timer = EngineTimer::new();
         let input = EngineInput::new();
         let camera = FirstPersonCamera::new(window.width(), window.height());
@@ -195,6 +202,9 @@ impl EngineRuntime {
             running: true,
             pause_menu: PauseMenu::default(),
             backpack_animations: true,
+            live_options: LiveOptions::default(),
+            profile_options: LiveOptions::default(),
+            display_selection: (startup.monitor, startup.resolution),
             visibility_scale: 1.0,
             camera_eye_height,
         })
@@ -215,13 +225,14 @@ impl EngineRuntime {
             if let Some(bridge) = &mut self.render_bridge {
                 bridge.load_render_profile(&profile);
             }
+            self.profile_options = LiveOptions::default();
             for line in profile.lines() {
                 let mut args = line.split_whitespace();
-                let (Some(command @ ("fov" | "hud_fov" | "rs_vis_distance" | "head_bob_factor")), Some(value)) =
-                    (args.next(), args.next())
+                let (Some(command), Some(value)) = (args.next(), args.next())
                 else {
                     continue;
                 };
+                self.profile_options.read(command, value);
                 let Ok(value) = value.parse::<f32>() else { continue };
                 match command {
                     "fov" if (5.0..180.0).contains(&value) => {
@@ -278,9 +289,13 @@ impl EngineRuntime {
             visibility_scale: self.visibility_scale,
             vsync: self.config.vsync,
             scene: self.render_bridge.as_ref().map(RenderBridge::scene_settings).unwrap_or_default(),
+            live: self.profile_options,
             ..Default::default()
         };
         let settings = self.pause_menu.configure(defaults, Some(path));
+        if self.world.is_none() && let Some(bridge) = &mut self.render_bridge {
+            bridge.configure_texture_lod(settings.live.texture_lod);
+        }
         if let Err(error) = self.apply_menu_settings(settings) {
             eprintln!("[options] Could not apply saved settings: {error}");
             let _ = self.apply_menu_settings(defaults);
@@ -289,9 +304,21 @@ impl EngineRuntime {
     }
 
     fn apply_menu_settings(&mut self, settings: MenuSettings) -> windows::core::Result<()> {
-        if self.config.window.visible && self.window.is_borderless() != settings.borderless {
-            self.window.toggle_fullscreen()?;
-            self.inventory.fit_bag_to_viewport(self.window.width(), self.window.height());
+        if self.config.window.visible {
+            let selection = (settings.monitor, settings.resolution);
+            if self.display_selection != selection {
+                let size = if settings.resolution == [0, 0] {
+                    [self.config.window.width, self.config.window.height]
+                } else {
+                    settings.resolution
+                };
+                self.window.apply_display(settings.borderless, settings.monitor, size)?;
+                self.display_selection = selection;
+                self.inventory.fit_bag_to_viewport(self.window.width(), self.window.height());
+            } else if self.window.is_borderless() != settings.borderless {
+                self.window.toggle_fullscreen()?;
+                self.inventory.fit_bag_to_viewport(self.window.width(), self.window.height());
+            }
         }
         self.backpack_animations = settings.extras.backpack_animations;
         self.inventory.set_item_picker_enabled(settings.extras.item_picker);
@@ -300,9 +327,17 @@ impl EngineRuntime {
         self.hud_weapon.base_hud_fov_factor = settings.hud_fov;
         self.visibility_scale = settings.visibility_scale;
         self.config.vsync = settings.vsync;
+        self.live_options = settings.live;
+        self.input.set_sensitivity(settings.live.mouse_sensitivity / 50.0);
+        self.inventory.set_hud_visible(settings.live.draw_hud);
+        self.hud_weapon.set_head_bob_factor(settings.live.head_bob.unwrap_or(1.0));
         if let Some(bridge) = &mut self.render_bridge {
             bridge.set_scene_settings(settings.scene);
+            bridge.set_hud_visibility(settings.live.draw_hud, settings.live.draw_weapon);
+            bridge.set_geometry_optimization(settings.live.static_optimization, settings.live.dynamic_optimization, settings.live.optimize_shadows);
         }
+        self.audio.set_category_volume(xray_audio::AudioCategory::Ambient, settings.live.ambient_volume);
+        self.audio.set_wind_enabled(settings.live.wind_sound);
         self.audio.set_master_volume(settings.master_volume);
         Ok(())
     }
@@ -761,6 +796,19 @@ impl EngineRuntime {
 
     /// Advance one frame of the game loop. Returns `false` when window closes or user quits.
     pub fn step_frame(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
+        let start = std::time::Instant::now();
+        let running = self.step_frame_inner()?;
+        let limit = self.live_options.frame_limit;
+        if running && self.renderer.is_some() && limit > 0 {
+            let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(limit));
+            if let Some(remaining) = interval.checked_sub(start.elapsed()) {
+                std::thread::sleep(remaining);
+            }
+        }
+        Ok(running)
+    }
+
+    fn step_frame_inner(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
         if !self.running {
             return Ok(false);
         }
@@ -1043,7 +1091,11 @@ impl EngineRuntime {
         if !modal_open && self.input.is_cursor_locked() {
             let (dx, dy) = self.input.mouse_delta();
             if dx != 0.0 || dy != 0.0 {
-                self.camera.rotate(dx, dy, self.input.sensitivity());
+                let aiming = self.hud_weapon.state == WeaponState::Aiming;
+                let fov_scale = self.camera.fov_deg / self.hud_weapon.base_world_fov_deg;
+                let aim_scale = if aiming { self.live_options.aim_sensitivity } else { 1.0 };
+                let vertical = if self.live_options.invert_mouse { -0.75 } else { 0.75 };
+                self.camera.rotate(dx, dy * vertical, self.input.sensitivity() * fov_scale * aim_scale);
             }
         }
 
@@ -1322,7 +1374,8 @@ impl EngineRuntime {
         let backpack_transition = self.hud_weapon.backpack_blocks_input();
         self.sync_cursor();
         self.hud.show_crosshair =
-            !ui_open_after && !backpack_transition && self.hud_weapon.state != WeaponState::Aiming;
+            self.live_options.draw_crosshair && !ui_open_after && !backpack_transition
+                && self.hud_weapon.state != WeaponState::Aiming;
 
         // Keep actor state and the 3D listener synced to their respective positions.
         if let Some(mgr) = &mut self.alife {

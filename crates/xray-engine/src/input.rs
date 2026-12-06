@@ -357,7 +357,8 @@ impl EngineInput {
     }
 
     pub fn set_sensitivity(&mut self, sens: f32) {
-        self.sensitivity = sens.clamp(0.0001, 0.05);
+        // X-Ray's 0.001 minimum mouse_sens becomes 0.00002 radians per count.
+        self.sensitivity = sens.clamp(0.00002, 0.05);
     }
 
     #[inline]

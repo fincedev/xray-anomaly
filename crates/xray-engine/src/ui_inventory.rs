@@ -1123,6 +1123,7 @@ pub struct InventoryManager {
     pub selected_uid: Option<u64>,
     pub drag: Option<DragState>,
     pub hover_target: Option<UseTarget>,
+    hud_visible: bool,
     pub dialogue: Option<DialoguePromptState>,
     pub hud_sync_dirty: bool,
     pub max_carry_weight_kg: f32,
@@ -1330,6 +1331,7 @@ impl InventoryManager {
             selected_uid: None,
             drag: None,
             hover_target: None,
+            hud_visible: true,
             dialogue: None,
             hud_sync_dirty: false,
             max_carry_weight_kg: 50.0,
@@ -1681,6 +1683,10 @@ impl InventoryManager {
             self.grid_scroll_row = 0;
             self.repack_bag();
         }
+    }
+
+    pub(crate) fn set_hud_visible(&mut self, visible: bool) {
+        self.hud_visible = visible;
     }
 
     pub(crate) fn item_picker_enabled(&self) -> bool {
@@ -2936,7 +2942,7 @@ impl InventoryManager {
         let fh = (height.max(64)) as f32;
 
         // The first-person overlay yields to the actor menu and backpack transitions.
-        if !self.open && !hud_weapon.is_some_and(HudWeaponController::backpack_blocks_input) {
+        if self.hud_visible && !self.open && !hud_weapon.is_some_and(HudWeaponController::backpack_blocks_input) {
             if show_crosshair && !self.is_modal_open() {
                 renderer.ui_fill_rect([fw * 0.5 - 1.0, fh * 0.5 - 1.0, 2.0, 2.0], [0.95; 4]);
                 drawn += 1;
@@ -2981,6 +2987,7 @@ impl InventoryManager {
         }
         // Center interaction prompt when looking at NPC/Trader/Item
         if let Some(target) = &self.hover_target
+            && self.hud_visible
             && !self.is_modal_open()
             && !hud_weapon.is_some_and(HudWeaponController::backpack_blocks_input)
         {

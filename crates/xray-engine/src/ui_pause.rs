@@ -14,9 +14,13 @@ use xray_vfs::{VfsSource, VirtualFileSystem};
 use crate::input::{Action, EngineInput, MouseButton};
 use crate::render_bridge::SceneSettings;
 use crate::ui_inventory::UiFontResource;
+use crate::window::Monitor;
 
 pub(crate) mod layout;
+mod catalog;
 mod settings;
+mod live;
+pub(crate) use live::LiveOptions;
 use layout::{MainAction, MenuArt, MenuLayouts, Rect, contains, draw_text_in};
 use settings::{Control, SettingsTab};
 
@@ -95,6 +99,9 @@ mod tests {
         let defaults = MenuSettings::default();
         let saved = MenuSettings {
             fov: 85.0,
+            monitor: 1,
+            resolution: [1024, 768],
+            live: LiveOptions { frame_limit: 60, invert_mouse: true, ..defaults.live },
             ..defaults
         };
         saved.save(&path).unwrap();
@@ -107,6 +114,9 @@ mod tests {
             let saved = MenuSettings::load(&path, defaults).unwrap();
             assert_eq!(saved.borderless, borderless);
             assert_eq!(saved.fov, 85.0);
+            assert_eq!((saved.monitor, saved.resolution), (1, [1024, 768]));
+            assert_eq!(saved.live.frame_limit, 60);
+            assert!(saved.live.invert_mouse);
             assert_eq!(menu.settings().borderless, borderless);
             assert_eq!(menu.pending.borderless, borderless);
             assert_eq!(menu.pending.fov, 90.0);
@@ -125,12 +135,15 @@ pub(crate) struct Extras {
 pub(crate) struct MenuSettings {
     pub extras: Extras,
     pub scene: SceneSettings,
+    pub live: LiveOptions,
     pub fov: f32,
     pub hud_fov: f32,
     pub visibility_scale: f32,
     pub master_volume: f32,
     pub vsync: bool,
     pub borderless: bool,
+    pub monitor: u32,
+    pub resolution: [u32; 2],
 }
 
 impl Default for MenuSettings {
@@ -141,12 +154,15 @@ impl Default for MenuSettings {
                 item_picker: false,
             },
             scene: SceneSettings::default(),
+            live: LiveOptions::default(),
             fov: crate::camera::DEFAULT_FOV_DEG,
             hud_fov: xray_formats::camera::DEFAULT_HUD_FOV_FACTOR,
             visibility_scale: 1.0,
             master_volume: 1.0,
             vsync: true,
             borderless: false,
+            monitor: 0,
+            resolution: [0, 0],
         }
     }
 }
@@ -190,6 +206,15 @@ impl MenuSettings {
                 }
                 "vsync" => settings.vsync = boolean().unwrap_or(settings.vsync),
                 "borderless" => settings.borderless = boolean().unwrap_or(settings.borderless),
+                "monitor" => settings.monitor = value.trim().parse().unwrap_or(settings.monitor),
+                "resolution" => {
+                    if let Some((width, height)) = value.trim().split_once('x')
+                        && let (Ok(width), Ok(height)) = (width.parse(), height.parse())
+                        && ((width, height) == (0, 0) || ((640..=16384).contains(&width) && (480..=16384).contains(&height)))
+                    {
+                        settings.resolution = [width, height];
+                    }
+                }
                 "geometry_lod" => {
                     settings.scene.geometry_lod =
                         number(0.1, 1.5).unwrap_or(settings.scene.geometry_lod);
@@ -214,7 +239,7 @@ impl MenuSettings {
                     settings.scene.volumetric_shafts =
                         boolean().unwrap_or(settings.scene.volumetric_shafts);
                 }
-                _ => {}
+                key => settings.live.read(key, value),
             }
         }
         Ok(settings)
@@ -225,10 +250,10 @@ impl MenuSettings {
             fs::create_dir_all(parent)?;
         }
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        let text = format!(
+        let mut text = format!(
             concat!(
                 "[extras]\nbackpack_animations = {}\ninventory_item_picker = {}\n\n",
-                "[display]\nfov = {}\nhud_fov = {}\nvisibility_scale = {}\nvsync = {}\nborderless = {}\n\n",
+                "[display]\nfov = {}\nhud_fov = {}\nvisibility_scale = {}\nvsync = {}\nborderless = {}\nmonitor = {}\nresolution = {}x{}\n\n",
                 "[graphics]\ngeometry_lod = {}\ndetail_radius = {}\ndetail_density = {}\ndetail_height = {}\n",
                 "sunlight = {}\nvolumetric_shafts = {}\n\n",
                 "[sound]\nmaster_volume = {}\n",
@@ -240,6 +265,9 @@ impl MenuSettings {
             self.visibility_scale,
             self.vsync,
             self.borderless,
+            self.monitor,
+            self.resolution[0],
+            self.resolution[1],
             self.scene.geometry_lod,
             self.scene.grass_radius,
             self.scene.grass_density,
@@ -248,6 +276,7 @@ impl MenuSettings {
             self.scene.volumetric_shafts,
             self.master_volume,
         );
+        self.live.write(&mut text);
         let result = fs::write(&temporary, text).and_then(|()| fs::rename(&temporary, path));
         if result.is_err() {
             let _ = fs::remove_file(temporary);
@@ -308,6 +337,13 @@ pub(crate) struct PauseMenu {
     current: MenuSettings,
     pending: MenuSettings,
     settings_tab: SettingsTab,
+    catalog: Option<catalog::Catalog>,
+    catalog_checked: bool,
+    family: [Option<usize>; 3],
+    catalog_controls: Vec<Control>,
+    settings_offset: usize,
+    monitors: Vec<Monitor>,
+    resolutions: Vec<[u32; 2]>,
     path: Option<PathBuf>,
     save_failed: bool,
     layouts: MenuLayouts,
@@ -329,6 +365,13 @@ impl Default for PauseMenu {
             current: defaults,
             pending: defaults,
             settings_tab: SettingsTab::Basic,
+            catalog: None,
+            catalog_checked: false,
+            family: [None; 3],
+            catalog_controls: Vec::new(),
+            settings_offset: 0,
+            monitors: Vec::new(),
+            resolutions: Vec::new(),
             path: None,
             save_failed: false,
             layouts: MenuLayouts::default(),
@@ -414,6 +457,9 @@ impl PauseMenu {
 
     pub fn reset_layouts(&mut self) {
         self.layouts = MenuLayouts::default();
+        self.catalog = None;
+        self.catalog_checked = false;
+        self.catalog_controls.clear();
         self.selector = None;
     }
 
@@ -424,6 +470,14 @@ impl PauseMenu {
         single_player: bool,
         language: &str,
     ) {
+        if self.page == Page::Settings && !self.catalog_checked && let Some(vfs) = vfs {
+            self.catalog_checked = true;
+            self.catalog = catalog::Catalog::load(vfs);
+            if self.catalog.is_some() {
+                self.select_group(0);
+                self.focused = 0;
+            }
+        }
         if let Some(vfs) = vfs
             && self.layouts.sync(
                 vfs,
@@ -472,6 +526,7 @@ impl PauseMenu {
         self.save_failed = false;
         self.load_error = None;
         self.save_offset = 0;
+        self.settings_offset = 0;
         self.selector = if page == Page::Main {
             self.layouts.main.as_ref().map(|layout| {
                 let target = layout.selector(0)[1];
@@ -531,7 +586,12 @@ impl PauseMenu {
                 MainAction::Title => MenuOutcome::Title,
                 MainAction::Options => {
                     self.pending = self.current;
+                    self.monitors = Monitor::available();
+                    self.refresh_resolutions();
                     self.settings_tab = SettingsTab::Basic;
+                    if self.catalog.is_some() {
+                        self.select_group(0);
+                    }
                     self.show(Page::Settings);
                     MenuOutcome::Stay
                 }
@@ -543,8 +603,8 @@ impl PauseMenu {
             };
         }
         if self.page == Page::Settings {
-            let control = self.settings_tab.controls().nth(row).unwrap();
-            return self.activate_setting(control);
+            let control = self.settings_controls().nth(row);
+            return control.map_or(MenuOutcome::Stay, |control| self.activate_setting(control));
         }
         match (self.page, row) {
             (Page::Quit | Page::Discard, 0) => self.back(),
@@ -600,13 +660,11 @@ impl PauseMenu {
             Control::Apply => self.show(Page::Main),
             Control::Cancel => return self.back(),
             Control::Reset => {
-                self.settings_tab
-                    .reset_fields(&mut self.pending, self.current);
+                self.reset_settings_page(self.current);
                 self.save_failed = false;
             }
-            Control::Default => self
-                .settings_tab
-                .reset_fields(&mut self.pending, self.defaults),
+            Control::Default => self.reset_settings_page(self.defaults),
+            Control::Group { id, .. } => self.select_group(id),
             Control::Visual | Control::Basic => self.settings_tab = SettingsTab::Basic,
             Control::Advanced => self.settings_tab = SettingsTab::Advanced,
             Control::Sound => self.settings_tab = SettingsTab::Sound,
@@ -614,14 +672,113 @@ impl PauseMenu {
             Control::Backpack => self.pending.extras.backpack_animations ^= true,
             Control::Picker => self.pending.extras.item_picker ^= true,
             Control::ScreenMode => self.pending.borderless ^= true,
+            Control::Monitor | Control::Resolution => { self.adjust_choice(control, 1); }
             Control::Vsync => self.pending.vsync ^= true,
+            Control::OptimizeShadows => self.pending.live.optimize_shadows ^= true,
             Control::Sunlight => self.pending.scene.sunlight ^= true,
             Control::SunShafts => self.pending.scene.volumetric_shafts ^= true,
+            Control::InvertMouse => self.pending.live.invert_mouse ^= true,
+            Control::Crosshair => self.pending.live.draw_crosshair ^= true,
+            Control::DrawHud => self.pending.live.draw_hud ^= true,
+            Control::DrawWeapon => self.pending.live.draw_weapon ^= true,
+            Control::WindSound => self.pending.live.wind_sound ^= true,
             _ => {
                 control.adjust(&mut self.pending, None, 1.0);
             }
         }
         MenuOutcome::Stay
+    }
+
+    fn settings_controls(&self) -> impl Iterator<Item = Control> + '_ {
+        self.catalog_controls.iter().copied().chain(
+            self.settings_tab.controls().take(if self.catalog.is_none() { usize::MAX } else { 0 }),
+        )
+    }
+
+    fn active_group(&self) -> Option<&catalog::Group> {
+        let id = self.family.iter().rev().find_map(|id| *id)?;
+        self.catalog.as_ref()?.groups.get(id)
+    }
+
+    fn select_group(&mut self, id: usize) {
+        let Some(catalog) = &self.catalog else { return };
+        let mut path = vec![id];
+        while let Some(parent) = catalog.groups[*path.last().unwrap()].parent {
+            path.push(parent);
+        }
+        path.reverse();
+        while path.len() < self.family.len() {
+            let Some(child) = catalog.children(path.last().copied()).next() else { break };
+            path.push(child);
+        }
+        self.family = std::array::from_fn(|index| path.get(index).copied());
+        self.settings_offset = 0;
+        self.catalog_controls.clear();
+        for (column, selected) in self.family.into_iter().enumerate() {
+            if selected.is_none() { break; }
+            let parent = column.checked_sub(1).and_then(|index| self.family[index]);
+            self.catalog_controls.extend(catalog.children(parent).enumerate().map(|(row, id)| {
+                Control::Group { id, column, row }
+            }));
+        }
+        self.catalog_controls.extend_from_slice(&catalog.groups[*path.last().unwrap()].rows);
+        self.catalog_controls.extend([Control::Apply, Control::Reset, Control::Default, Control::Cancel]);
+        self.focused = self.catalog_controls.iter().position(|control| {
+            matches!(control, Control::Group { id: index, .. } if *index == id)
+        }).unwrap_or(0);
+    }
+
+    fn reset_settings_page(&mut self, source: MenuSettings) {
+        if let Some(group) = self.active_group() {
+            let mut pending = self.pending;
+            for &control in &group.rows {
+                control.reset(&mut pending, source);
+            }
+            self.pending = pending;
+        } else {
+            self.settings_tab.reset_fields(&mut self.pending, source);
+        }
+        self.refresh_resolutions();
+    }
+
+    fn refresh_resolutions(&mut self) {
+        self.resolutions = self.monitors.iter().find(|monitor| monitor.id == self.pending.monitor)
+            .or_else(|| self.monitors.iter().find(|monitor| monitor.primary))
+            .map_or_else(Vec::new, Monitor::resolutions);
+    }
+
+    fn adjust_choice(&mut self, control: Control, direction: isize) -> bool {
+        match control {
+            Control::Monitor => {
+                let count = self.monitors.len() + 1;
+                let index = self.monitors.iter().position(|monitor| monitor.id == self.pending.monitor)
+                    .map_or(0, |index| index + 1);
+                let next = (index as isize + direction).rem_euclid(count as isize) as usize;
+                self.pending.monitor = next.checked_sub(1).map_or(0, |next| self.monitors[next].id);
+                self.refresh_resolutions();
+                if !self.resolutions.contains(&self.pending.resolution) {
+                    self.pending.resolution = [0, 0];
+                }
+            }
+            Control::Resolution if !self.pending.borderless => {
+                let count = self.resolutions.len() + 1;
+                let index = self.resolutions.iter().position(|size| *size == self.pending.resolution)
+                    .map_or(0, |index| index + 1);
+                let next = (index as isize + direction).rem_euclid(count as isize) as usize;
+                self.pending.resolution = next.checked_sub(1).map_or([0, 0], |next| self.resolutions[next]);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn settings_lists(&self) -> (usize, usize) {
+        let first = self.settings_controls().take_while(|control| control.category().is_some()).count();
+        (first, self.settings_controls().count().saturating_sub(first + 4))
+    }
+
+    fn settings_row_space(&self) -> usize {
+        self.layouts.options.as_ref().map_or(0, layout::OptionsLayout::visible_rows)
     }
 
     fn fallback_main(&self) -> &'static [MainAction] {
@@ -656,7 +813,7 @@ impl PauseMenu {
                 .as_ref()
                 .map_or_else(|| self.fallback_main().len(), |layout| layout.buttons.len()),
             Page::Load => self.saves.len() + 1,
-            Page::Settings => self.settings_tab.controls().count(),
+            Page::Settings => self.settings_controls().count(),
             _ => self.page.rows().len(),
         }
     }
@@ -673,10 +830,14 @@ impl PauseMenu {
         let rect = match self.page {
             Page::Main => self.layouts.main.as_ref().map(|layout| layout.row(row)),
             Page::Settings => self.layouts.options.as_ref().and_then(|layout| {
-                self.settings_tab
-                    .controls()
-                    .nth(row)
-                    .map(|control| control.rect(layout, row, self.settings_tab))
+                let (start, rows) = self.settings_lists();
+                if (start..start + rows).contains(&row)
+                    && !(start + self.settings_offset..start + self.settings_offset + layout.visible_rows()).contains(&row)
+                {
+                    return Some([0.0; 4]);
+                }
+                self.settings_controls().nth(row)
+                    .map(|control| control.rect(layout, row.saturating_sub(start + self.settings_offset)))
             }),
             _ => None,
         };
@@ -711,6 +872,14 @@ impl PauseMenu {
         if self.page == Page::Load {
             self.save_offset = self.save_offset.min(row).max(row.saturating_sub(8));
         }
+        if self.page == Page::Settings {
+            let (start, rows) = self.settings_lists();
+            if (start..start + rows).contains(&row) {
+                let row = row - start;
+                self.settings_offset = self.settings_offset.min(row)
+                    .max(row.saturating_sub(self.settings_row_space().saturating_sub(1)));
+            }
+        }
         self.focused = row;
     }
 
@@ -743,11 +912,25 @@ impl PauseMenu {
             };
             self.focus(next);
         }
+        if self.page == Page::Settings && input.wheel_delta() != 0.0 {
+            let (start, rows) = self.settings_lists();
+            let space = self.settings_row_space();
+            self.settings_offset = if input.wheel_delta() > 0.0 {
+                self.settings_offset.saturating_sub(3)
+            } else {
+                (self.settings_offset + 3).min(rows.saturating_sub(space))
+            };
+            if (start..start + rows).contains(&self.focused) {
+                let first = start + self.settings_offset;
+                self.focused = self.focused.clamp(first, first + space.max(1) - 1);
+            }
+        }
         if !native_quit && let Some(row) = self.shown_rows().find(|row| {
+            let rect = self.button_rect(*row, [width, height]);
             contains(
-                self.button_rect(*row, [width, height]),
+                rect,
                 input.mouse_position(),
-            )
+            ) && rect[2] > 0.0 && rect[3] > 0.0
         }) {
             if input.is_mouse_just_pressed(MouseButton::Left) {
                 self.focus(row);
@@ -759,8 +942,7 @@ impl PauseMenu {
             if self.page == Page::Settings
                 && input.is_mouse_down(MouseButton::Left)
                 && self
-                    .settings_tab
-                    .controls()
+                    .settings_controls()
                     .nth(row)
                     .is_some_and(|control| control != Control::ScreenMode)
                 && self.adjust_setting_at(row, [width, height], input.mouse_position())
@@ -781,13 +963,13 @@ impl PauseMenu {
         if input.is_key_just_pressed(EngineInput::VK_TAB) {
             self.focus((self.focused + 1) % count);
         }
-        if self.page == Page::Settings
-            && let Some(control) = self.settings_tab.controls().nth(self.focused)
+        let selected = (self.page == Page::Settings).then(|| self.settings_controls().nth(self.focused)).flatten();
+        if let Some(control) = selected
         {
-            if input.is_key_just_pressed(usize::from(VK_LEFT.0)) {
+            if input.is_key_just_pressed(usize::from(VK_LEFT.0)) && !self.adjust_choice(control, -1) {
                 control.adjust(&mut self.pending, None, -1.0);
             }
-            if input.is_key_just_pressed(usize::from(VK_RIGHT.0)) {
+            if input.is_key_just_pressed(usize::from(VK_RIGHT.0)) && !self.adjust_choice(control, 1) {
                 control.adjust(&mut self.pending, None, 1.0);
             }
         }
@@ -803,15 +985,11 @@ impl PauseMenu {
         if self.page != Page::Settings {
             return false;
         }
-        let Some((control, layout)) = self
-            .settings_tab
-            .controls()
-            .nth(row)
-            .zip(self.layouts.options.as_ref())
+        let Some((control, layout)) = self.settings_controls().nth(row).zip(self.layouts.options.as_ref())
         else {
             return false;
         };
-        let rect = control.rect(layout, row, self.settings_tab);
+        let rect = control.rect(layout, row.saturating_sub(self.settings_lists().0 + self.settings_offset));
         let vp = viewport(size);
         if let Some(track) = control.slider_rect(layout, rect) {
             let [x, _, width, _] = vp.virtual_to_screen_rect(track);

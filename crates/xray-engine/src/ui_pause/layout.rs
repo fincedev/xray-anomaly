@@ -274,7 +274,7 @@ pub(super) struct OptionsLayout {
     pub header_text: Rect,
     pub header_lines: [Option<TextureWidget>; 2],
     pub header_spacing: f32,
-    pub trees: [Rect; 2],
+    pub trees: [Rect; 3],
     pub tree_label: Rect,
     pub tree_pitch: f32,
     pub row_height: f32,
@@ -295,6 +295,14 @@ pub(super) struct OptionsLayout {
 }
 
 impl OptionsLayout {
+    pub fn rows_top(&self) -> f32 {
+        self.header[1] + self.header[3] + self.header_spacing - 20.0
+    }
+
+    pub fn visible_rows(&self) -> usize {
+        ((self.area[1] + self.area[3] - self.rows_top()) / self.row_height).floor().max(1.0) as usize
+    }
+
     pub fn read(xml: &XmlDocument, table: Option<&LocalizationTable>) -> Option<Self> {
         let main = xml.navigate("main", 0)?;
         let origin = [main.attr_f32("x", 0.0), main.attr_f32("y", 0.0)];
@@ -310,8 +318,10 @@ impl OptionsLayout {
         let row_height = main.navigate("st", 0)?.attr_f32("height", 0.0);
         let tree_pitch = main.navigate("st_tree", 0)?.attr_f32("height", 0.0);
         let tab = TextureWidget::read(elements.navigate("btn_list", 0)?, [0.0; 2])?;
-        let trees =
-            [rect("tree_1")?, rect("tree_2")?].map(|[x, y, _, _]| [x, y, tab.rect[2], tab.rect[3]]);
+        let first = rect("tree_1")?;
+        let second = rect("tree_2")?;
+        let third = rect("tree_3").unwrap_or([second[0] * 2.0 - first[0], second[1], 0.0, 0.0]);
+        let trees = [first, second, third].map(|[x, y, _, _]| [x, y, tab.rect[2], tab.rect[3]]);
         let mut labels = ["Apply", "Reset", "Default", "Cancel"].map(str::to_owned);
         let mut buttons = Vec::new();
         for (i, name) in ["btn_accept", "btn_reset", "btn_default", "btn_cancel"]
@@ -406,7 +416,7 @@ impl MenuLayouts {
                 2
             };
             for lang in &languages[..count] {
-                for name in ["ui_st_mm.xml", "ui_st_options.xml"] {
+                for name in ["ui_st_mm.xml", "ui_st_options.xml", "ui_st_keybinding.xml"] {
                     if let Ok(doc) = load_xml_from_vfs(vfs, &format!("configs/text/{lang}/{name}"))
                     {
                         table.merge_doc(&doc);

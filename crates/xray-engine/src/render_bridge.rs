@@ -40,7 +40,7 @@ use xray_formats::details::{
 use xray_formats::hom::{frustum_planes, ClipFrustum};
 use xray_formats::lighting::{HEMI_SAMPLE_DIRS, LightTrackConfig, ObjectLightTracker};
 use xray_formats::ogf::{
-    matrix_mul_43, matrix_mul_44, matrix_set_xyz_translate, matrix_transform_point, vector_generate_orthonormal_basis, OgfModel,
+    matrix_mul_43, matrix_mul_44, matrix_set_xyz_translate, matrix_transform_point, vector_generate_orthonormal_basis, OgfBSphere, OgfModel,
     OgfVisualType, StaticVertex, XRayMatrix, XRAY_IDENTITY_MATRIX,
 };
 use xray_formats::postprocess::{LuminanceConfig, TonemapParams};
@@ -185,6 +185,7 @@ struct GpuWorldMesh {
     bsphere_center: [f32; 3],
     bsphere_radius: f32,
     is_static_caster: bool,
+    can_optimize: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -209,17 +210,51 @@ struct GpuOgfSubMesh {
     albedo_tex: DescriptorIndex,
     normal_tex: DescriptorIndex,
     material_tex: DescriptorIndex,
+    bounds: Option<OgfBSphere>,
 }
 
 struct DynamicDrawInstance {
     submeshes: Arc<[GpuOgfSubMesh]>,
     transform_index: u32,
+    transform: [[f32; 4]; 4],
     visibility: DynamicVisibility,
 }
 
 struct DynamicVisibility {
     camera: bool,
     shadows: [bool; 3],
+}
+
+// X-Ray's IsValuableToRender compares bounding sphere volume (m³) and distance
+// scaled by the horizontal FOV. Level zero disables these optional cutoffs.
+const STATIC_CUTOFFS: [[(f32, f32); 5]; 4] = [
+    [(10., 150.), (100., 200.), (500., 250.), (2500., 350.), (7000., 400.)],
+    [(25., 50.), (200., 150.), (1000., 200.), (2500., 300.), (7000., 400.)],
+    [(50., 50.), (400., 150.), (1500., 200.), (5000., 300.), (20000., 350.)],
+    [(50., 35.), (500., 125.), (1750., 175.), (5250., 250.), (25000., 300.)],
+];
+const DYNAMIC_CUTOFFS: [[(f32, f32); 3]; 4] = [
+    [(1., 80.), (3., 150.), (4000., 250.)],
+    [(1., 40.), (4., 100.), (4000., 200.)],
+    [(1.4, 30.), (4., 80.), (4000., 150.)],
+    [(2., 30.), (8., 50.), (4000., 110.)],
+];
+
+fn past_geometry_cutoff(radius: f32, distance_sq: f32, fov: f32, limits: &[(f32, f32)]) -> bool {
+    if radius <= 1e-4 || limits.is_empty() { return false; }
+    let volume = (4.0 * std::f32::consts::PI / 3.0) * radius * radius * radius;
+    let scaled_distance_sq = distance_sq * (fov / 67.0).powi(2);
+    limits.iter().any(|&(size, distance)| volume < size && scaled_distance_sq > distance * distance)
+}
+
+impl DynamicDrawInstance {
+    fn culled(&self, part: &GpuOgfSubMesh, camera: &FirstPersonCamera, cutoffs: &[(f32, f32)]) -> bool {
+        if cutoffs.is_empty() { return false; }
+        part.bounds.is_some_and(|bounds| {
+            let position = matrix_transform_point(&self.transform, bounds.center);
+            past_geometry_cutoff(bounds.radius, distance_sq(camera.position, position), camera.fov_deg, cutoffs)
+        })
+    }
 }
 
 fn classify_dynamic_visibility(
@@ -362,6 +397,11 @@ pub struct RenderBridge {
     hud_mesh_cache: BTreeMap<String, MeshHandle>,
     hud_textures: BTreeMap<(String, bool), HudTextures>,
     hud_texture_lod: u32,
+    world_texture_lod: u32,
+    reduce_texture_lod_patterns: Option<Vec<String>>,
+    show_hud_overlay: bool,
+    show_hud_weapon: bool,
+    geometry_optimization: (u32, u32, bool),
     hud_light_tracker: ObjectLightTracker,
     hud_light_config: LightTrackConfig,
     ambient_scale: f32,
@@ -430,6 +470,11 @@ impl RenderBridge {
             hud_mesh_cache: BTreeMap::new(),
             hud_textures: BTreeMap::new(),
             hud_texture_lod: 0,
+            world_texture_lod: 0,
+            reduce_texture_lod_patterns: None,
+            show_hud_overlay: true,
+            show_hud_weapon: true,
+            geometry_optimization: (0, 0, true),
             hud_light_tracker: ObjectLightTracker::default(),
             hud_light_config: LightTrackConfig::default(),
             ambient_scale: 1.0,
@@ -442,6 +487,7 @@ impl RenderBridge {
                 albedo_tex: fallback_albedo,
                 normal_tex: fallback_normal,
                 material_tex: fallback_material,
+                bounds: None,
             }]),
             ui_font: None,
             pause_font_height: 0,
@@ -483,6 +529,27 @@ impl RenderBridge {
         self.wallmark_vertices = vertices;
     }
 
+    pub(crate) fn set_hud_visibility(&mut self, overlay: bool, weapon: bool) {
+        self.show_hud_overlay = overlay;
+        self.show_hud_weapon = weapon;
+    }
+
+    pub(crate) fn set_geometry_optimization(&mut self, static_level: u32, dynamic_level: u32, shadows: bool) {
+        self.geometry_optimization = (static_level, dynamic_level, shadows);
+    }
+
+    pub(crate) fn configure_texture_lod(&mut self, lod: u32) {
+        self.world_texture_lod = lod;
+        self.hud_texture_lod = lod;
+        self.hud_textures.clear();
+    }
+
+    fn load_material_texture(&self, renderer: &mut Dx12Renderer, vfs: Option<&VirtualFileSystem>, path: &str) -> Option<DescriptorIndex> {
+        let reduce = self.reduce_texture_lod_patterns.as_deref().unwrap_or_default().iter()
+            .any(|pattern| path.contains(pattern));
+        try_load_vfs_texture_mips(renderer, vfs, path, hud_first_mip(self.world_texture_lod, reduce))
+    }
+
     /// Enqueue a billboard particle instance for the upcoming Stage (e) particle pass.
     pub fn push_particle(&mut self, particle: GpuParticleInstance) {
         self.frame_particles.push(particle);
@@ -514,6 +581,14 @@ impl RenderBridge {
         vfs: Option<&VirtualFileSystem>,
     ) -> WinResult<()> {
         const GEOMETRY_PAGE_BYTES: usize = 8 * 1024 * 1024;
+
+        if self.world_texture_lod > 0 && let Some(vfs) = vfs {
+            self.reduce_texture_lod_patterns.get_or_insert_with(|| {
+                load_ltx_tree_from_vfs(vfs, "$game_configs$/system.ltx", &[]).ok()
+                    .and_then(|mut config| config.sections.remove("reduce_lod_texture_list"))
+                    .map_or_else(Vec::new, |section| section.entries.into_keys().collect())
+            });
+        }
 
         // 1. Static visual meshes + fastpath shadow/depth buffers + bindless textures
         let shader_library = vfs.and_then(|vfs| load_shaders_xr_from_vfs(vfs).ok());
@@ -559,7 +634,7 @@ impl RenderBridge {
                         };
                         (
                             self.resolve_material_textures(renderer, vfs, &visual.texture_links),
-                            Self::resolve_world_surface(renderer, vfs, &world.level_dir, spec, &visual.texture_links),
+                            self.resolve_world_surface(renderer, vfs, &world.level_dir, spec, &visual.texture_links),
                             hemisphere_map,
                             forward,
                         )
@@ -578,6 +653,7 @@ impl RenderBridge {
                     bsphere_radius: visual.bsphere.radius,
                     // CBlender_deffer_aref has no shadow element for alpha blends.
                     is_static_caster: forward.is_none() && !matches!(visual.visual_type, OgfVisualType::Lod),
+                    can_optimize: !matches!(visual.visual_type, OgfVisualType::Lod | OgfVisualType::TreeSt | OgfVisualType::TreePm),
                 });
             }
             Ok(())
@@ -663,7 +739,7 @@ impl RenderBridge {
                     let vpath = vfs
                         .and_then(|vfs| resolve_level_texture_vpath(vfs, &world.level_dir, &obj.texture))
                         .unwrap_or_else(|| texture_stem_to_dds_vpath(&obj.texture));
-                    try_load_vfs_texture(renderer, vfs, &vpath)
+                    self.load_material_texture(renderer, vfs, &vpath)
                 } else {
                     Some(self.fallback_white)
                 };
@@ -692,24 +768,25 @@ impl RenderBridge {
         let Some(first) = links.first() else {
             return (self.fallback_albedo, self.fallback_normal, self.fallback_material);
         };
-        let albedo = try_load_vfs_texture(renderer, vfs, &first.diffuse_dds)
+        let albedo = self.load_material_texture(renderer, vfs, &first.diffuse_dds)
             .unwrap_or(self.fallback_albedo);
         let normal_vpath = first
             .ext_normal_map_dds
             .as_deref()
             .or_else(|| first.bump.as_ref().map(|b| b.bump_dds.as_str()));
         let normal = normal_vpath
-            .and_then(|p| try_load_vfs_texture(renderer, vfs, p))
+            .and_then(|p| self.load_material_texture(renderer, vfs, p))
             .unwrap_or(self.fallback_normal);
         let material = first
             .bump
             .as_ref()
-            .and_then(|b| try_load_vfs_texture(renderer, vfs, &b.bump_hash_dds))
+            .and_then(|b| self.load_material_texture(renderer, vfs, &b.bump_hash_dds))
             .unwrap_or(self.fallback_material);
         (albedo, normal, material)
     }
 
     fn resolve_world_surface(
+        &self,
         renderer: &mut Dx12Renderer,
         vfs: Option<&VirtualFileSystem>,
         level_dir: &str,
@@ -723,7 +800,7 @@ impl RenderBridge {
                 };
                 let mut load = |stem: &str| {
                     let path = resolve_level_texture_vpath(vfs, level_dir, stem)?;
-                    try_load_vfs_texture(renderer, Some(vfs), &path)
+                    self.load_material_texture(renderer, Some(vfs), &path)
                 };
                 let Some(mask) = load(&format!("{}_mask", base.diffuse_name)) else {
                     return GBufferSurface::Opaque;
@@ -808,6 +885,7 @@ impl RenderBridge {
                     albedo_tex,
                     normal_tex,
                     material_tex,
+                    bounds: Some(model.header.bsphere),
                 });
             }
         }
@@ -871,6 +949,7 @@ impl RenderBridge {
             draws.push(DynamicDrawInstance {
                 submeshes,
                 transform_index: tf_idx,
+                transform: xf,
                 visibility,
             });
         }
@@ -890,6 +969,7 @@ impl RenderBridge {
             draws.push(DynamicDrawInstance {
                 submeshes,
                 transform_index: tf_idx,
+                transform: xf,
                 visibility,
             });
         }
@@ -1448,6 +1528,14 @@ impl RenderBridge {
         let vp_xray = matrix_mul_44(&proj_mat, &view_mat);
         let frustum = ClipFrustum::from_view_proj_dx(&vp_xray, frustum_planes::ALL);
         let ssa_discard = self.ssa_discard(renderer, camera);
+        let (static_level, dynamic_level, optimize_shadows) = self.geometry_optimization;
+        let static_cutoffs = static_level.checked_sub(1).and_then(|level| STATIC_CUTOFFS.get(level as usize)).map_or(&[][..], |profile| &profile[..]);
+        let dynamic_cutoffs = dynamic_level.checked_sub(1).and_then(|level| DYNAMIC_CUTOFFS.get(level as usize)).map_or(&[][..], |profile| &profile[..]);
+        let mut shadow_cutoffs = [(0.0, 0.0); 6];
+        shadow_cutoffs[..5].copy_from_slice(&STATIC_CUTOFFS[2]);
+        if let Some(cascade) = self.config.sun_cascades.cascades.last() {
+            shadow_cutoffs[5] = (50000.0, cascade.size);
+        }
         const MAX_VIS_DIST: f32 = 280.0;
 
         let env = world.and_then(|w| w.weather.current_env.as_ref());
@@ -1471,6 +1559,7 @@ impl RenderBridge {
         )).flatten();
         let is_aiming_ads = hud_weapon.as_ref().is_some_and(|hw| hw.state == WeaponState::Aiming);
         let mut hud_draws = hud_weapon.as_deref_mut()
+            .filter(|weapon| self.show_hud_weapon || weapon.backpack_blocks_input())
             .and_then(|weapon| self.prepare_hud_draws(renderer, weapon, camera, vfs));
 
         // ---------------------------------------------------------------------
@@ -1503,6 +1592,7 @@ impl RenderBridge {
             if mesh.bsphere_radius > 1e-4 {
                 if dist_sq > (MAX_VIS_DIST + mesh.bsphere_radius).powi(2)
                     || below_ssa_discard(mesh.bsphere_radius, dist_sq, ssa_discard)
+                    || (mesh.can_optimize && past_geometry_cutoff(mesh.bsphere_radius, dist_sq, camera.fov_deg, static_cutoffs))
                 {
                     continue;
                 }
@@ -1532,6 +1622,7 @@ impl RenderBridge {
         }
         for inst in dynamic_draws.iter().filter(|instance| instance.visibility.camera) {
             for sub in inst.submeshes.iter() {
+                if inst.culled(sub, camera, dynamic_cutoffs) { continue; }
                 renderer.draw_gbuffer_mesh(
                     sub.mesh_handle,
                     Some(sub.albedo_tex),
@@ -1591,12 +1682,9 @@ impl RenderBridge {
                             {
                                 continue;
                             }
-                            // Far cascade detail culling: skip clutter smaller than 2.0m in cascade 2
-                            if cascade_idx == 2 && mesh.bsphere_radius < 2.0 {
-                                continue;
-                            }
-                            // Mid cascade detail culling: skip tiny clutter smaller than 0.5m in cascade 1
-                            if cascade_idx == 1 && mesh.bsphere_radius < 0.5 {
+                            if optimize_shadows && static_level > 0
+                                && past_geometry_cutoff(mesh.bsphere_radius, dist_sq, camera.fov_deg, &shadow_cutoffs)
+                            {
                                 continue;
                             }
                         }
@@ -1605,6 +1693,9 @@ impl RenderBridge {
                     }
                     for inst in dynamic_draws.iter().filter(|instance| instance.visibility.shadows[cascade_idx]) {
                         for sub in inst.submeshes.iter() {
+                            if optimize_shadows && dynamic_level > 0 && inst.culled(sub, camera, &shadow_cutoffs) {
+                                continue;
+                            }
                             shadow_draws.push((sub.mesh_handle, inst.transform_index));
                         }
                     }
@@ -1959,7 +2050,7 @@ impl RenderBridge {
                         renderer, vfs, width, height, font, self.inventory_atlas.as_ref(),
                     );
                 }
-            } else {
+            } else if self.show_hud_overlay {
                 let fw = width as f32;
                 let fh = height as f32;
                 if hud.show_crosshair && !is_aiming_ads {
@@ -1989,9 +2080,9 @@ impl RenderBridge {
                     [0.2, 0.68, 0.92, 0.95],
                 );
                 stats.ui_elements_drawn += 4;
-                if let Some(lt) = level_transition {
-                    stats.ui_elements_drawn += lt.render_ui(renderer, vfs, width, height, font_ref);
-                }
+            }
+            if inventory.is_none() && let Some(lt) = level_transition && !lt.is_loading() {
+                stats.ui_elements_drawn += lt.render_ui(renderer, vfs, width, height, font_ref);
             }
             self.ui_cursor_drawn = cursor.is_some_and(|position| {
                 self.draw_ui_cursor(renderer, vfs, [width, height], position)

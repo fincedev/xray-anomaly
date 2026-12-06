@@ -259,6 +259,7 @@ pub struct AudioManager {
 
     // Weather looping voices
     wind_voice: Option<VoiceId>,
+    wind_enabled: bool,
     rain_voice: Option<VoiceId>,
     wind_gain: f32,
     rain_gain: f32,
@@ -299,6 +300,7 @@ impl AudioManager {
             landings_triggered: 0,
             last_footstep_surface: None,
             wind_voice: None,
+            wind_enabled: true,
             rain_voice: None,
             wind_gain: 0.0,
             rain_gain: 0.0,
@@ -352,6 +354,10 @@ impl AudioManager {
         if let Ok(mut m) = self.mixer.lock() {
             m.set_category_volume(category, volume);
         }
+    }
+
+    pub fn set_wind_enabled(&mut self, enabled: bool) {
+        self.wind_enabled = enabled;
     }
 
     pub fn register_clip(&mut self, key: impl Into<String>, clip: Arc<SoundClip>) {
@@ -604,7 +610,11 @@ impl AudioManager {
         listener_pos: [f32; 3],
         thunder: Option<(&str, [f32; 3], f32)>,
     ) {
-        let target_wind = (0.08 + wind_velocity.max(0.0) * 0.045).clamp(0.05, 0.75);
+        let target_wind = if self.wind_enabled {
+            (0.08 + wind_velocity.max(0.0) * 0.045).clamp(0.05, 0.75)
+        } else {
+            0.0
+        };
         let target_rain = ((rain_density.max(0.0) * 0.8 + wetness.clamp(0.0, 1.0) * 0.25) * 0.9)
             .clamp(0.0, 0.85);
         self.wind_gain = target_wind;
