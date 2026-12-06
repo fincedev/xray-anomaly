@@ -166,7 +166,7 @@ impl EngineRuntime {
 
         let (renderer, render_bridge) = if init_renderer {
             let mut r = Dx12Renderer::new(1)?;
-            r.attach_window(window.hwnd(), window.width(), window.height())?;
+            r.attach_window_with_frame_latency(window.hwnd(), window.width(), window.height(), config.window.visible)?;
             let rb = RenderBridge::new(&mut r, RenderBridgeConfig::default())?;
             (Some(r), Some(rb))
         } else {
@@ -284,6 +284,7 @@ impl EngineRuntime {
                 backpack_animations: true,
                 item_picker: self.inventory.item_picker_enabled(),
                 menu_mouse_acceleration: false,
+                menu_mouse_smoothing: false,
             },
             fov: self.hud_weapon.base_world_fov_deg,
             hud_fov: self.hud_weapon.base_hud_fov_factor,
@@ -365,8 +366,9 @@ impl EngineRuntime {
     fn render_pause_menu(&mut self) -> windows::core::Result<()> {
         if let (Some(renderer), Some(bridge)) = (&mut self.renderer, &mut self.render_bridge) {
             renderer.begin_frame()?;
+            let cursor = self.pause_menu.pointer_position(self.input.mouse_position());
             bridge.render_pause_menu(
-                renderer, &self.pause_menu, self.vfs.as_deref(), self.network.is_none(), self.input.mouse_position(),
+                renderer, &self.pause_menu, self.vfs.as_deref(), self.network.is_none(), cursor,
             )?;
             renderer.end_frame(self.config.vsync)?;
         }
@@ -815,6 +817,10 @@ impl EngineRuntime {
             return Ok(false);
         }
 
+        if let Some(renderer) = &mut self.renderer {
+            renderer.prepare_menu_frame(self.pause_menu.is_open() && self.window.is_foreground())?;
+        }
+
         // 1. Process OS window messages
         let previous_size = (self.window.width(), self.window.height());
         let active = self.window.poll_events(&mut self.input);
@@ -867,7 +873,8 @@ impl EngineRuntime {
             );
         }
         if self.pause_menu.is_open() {
-            match self.pause_menu.handle_input(&self.input, width, height) {
+            let drawn_cursor = render_active && self.render_bridge.as_ref().is_some_and(|bridge| bridge.ui_cursor_drawn);
+            match self.pause_menu.handle_input(&self.input, width, height, drawn_cursor) {
                 MenuOutcome::Quit => {
                     self.window.set_cursor_mode(CursorMode::System, &mut self.input);
                     self.running = false;

@@ -58,13 +58,19 @@ pub(super) enum Control {
     Backpack,
     Picker,
     MenuMouseAcceleration,
+    MenuMouseSmoothing,
     Apply,
     Reset,
     Default,
     Cancel,
 }
 
-pub(super) const EXTRA_CONTROLS: &[Control] = &[Control::Backpack, Control::Picker, Control::MenuMouseAcceleration];
+pub(super) const EXTRA_CONTROLS: &[Control] = &[
+    Control::Backpack,
+    Control::Picker,
+    Control::MenuMouseAcceleration,
+    Control::MenuMouseSmoothing,
+];
 
 impl SettingsTab {
     pub fn controls(self) -> impl Iterator<Item = Control> {
@@ -241,6 +247,7 @@ impl Control {
             Self::Backpack => ("", "Backpack animations"),
             Self::Picker => ("", "Inventory item picker"),
             Self::MenuMouseAcceleration => ("", "Menu mouse acceleration"),
+            Self::MenuMouseSmoothing => ("", "Menu mouse smoothing"),
             Self::Apply => ("", "Apply"),
             Self::Reset => ("", "Reset"),
             Self::Default => ("", "Default"),
@@ -369,6 +376,7 @@ impl Control {
             Self::Backpack => Some(settings.extras.backpack_animations),
             Self::Picker => Some(settings.extras.item_picker),
             Self::MenuMouseAcceleration => Some(settings.extras.menu_mouse_acceleration),
+            Self::MenuMouseSmoothing => Some(settings.extras.menu_mouse_smoothing),
             Self::Crosshair => Some(settings.live.draw_crosshair),
             Self::DrawHud => Some(settings.live.draw_hud),
             Self::DrawWeapon => Some(settings.live.draw_weapon),
@@ -420,6 +428,9 @@ impl Control {
             Self::Picker => settings.extras.item_picker = source.extras.item_picker,
             Self::MenuMouseAcceleration => {
                 settings.extras.menu_mouse_acceleration = source.extras.menu_mouse_acceleration;
+            }
+            Self::MenuMouseSmoothing => {
+                settings.extras.menu_mouse_smoothing = source.extras.menu_mouse_smoothing;
             }
             _ => {}
         }

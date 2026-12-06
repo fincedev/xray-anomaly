@@ -3,8 +3,9 @@
 //! Wraps DXGI Flip-Discard swapchains, managing RTV descriptor heaps, backbuffer resources,
 //! presentation synchronization, and window resize operations.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{Interface, Result as WinResult};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12Resource,
     D3D12_CLEAR_VALUE, D3D12_CLEAR_VALUE_0, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -22,7 +23,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory4, IDXGISwapChain3, IDXGISwapChain4, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use crate::device::FRAME_BUFFER_COUNT;
 
@@ -35,6 +38,20 @@ pub struct SwapChainManager {
     pub depth_buffer: Option<ID3D12Resource>,
     pub width: u32,
     pub height: u32,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    frame_latency: Option<FrameLatency>,
+}
+
+struct FrameLatency {
+    handle: HANDLE,
+    limit: u32,
+    waited: AtomicBool,
+}
+
+impl Drop for FrameLatency {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
 }
 
 impl SwapChainManager {
@@ -47,7 +64,19 @@ impl SwapChainManager {
         width: u32,
         height: u32,
     ) -> WinResult<Self> {
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Self::new_with_frame_latency(factory, direct_queue, device, hwnd, width, height, false)
+    }
+
+    pub(crate) fn new_with_frame_latency(
+        factory: &IDXGIFactory4,
+        direct_queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        waitable: bool,
+    ) -> WinResult<Self> {
+        let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -64,12 +93,27 @@ impl SwapChainManager {
             Flags: 0,
         };
 
-        let swapchain_base: IDXGISwapChain3 = unsafe {
-            factory
-                .CreateSwapChainForHwnd(direct_queue, hwnd, &desc, None, None)?
-                .cast()?
+        let create = |desc: &DXGI_SWAP_CHAIN_DESC1| unsafe {
+            factory.CreateSwapChainForHwnd(direct_queue, hwnd, desc, None, None)
+        };
+        if waitable {
+            desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+        }
+        let swapchain_base: IDXGISwapChain3 = match create(&desc) {
+            Ok(chain) => chain.cast()?,
+            Err(_) if waitable => {
+                desc.Flags = 0;
+                create(&desc)?.cast()?
+            }
+            Err(error) => return Err(error),
         };
         let swapchain: IDXGISwapChain4 = swapchain_base.cast()?;
+        let frame_latency = if desc.Flags != 0 {
+            let handle = unsafe { swapchain.GetFrameLatencyWaitableObject() };
+            (!handle.is_invalid()).then(|| FrameLatency { handle, limit: 1, waited: AtomicBool::new(false) })
+        } else {
+            None
+        };
 
         // Create RTV Descriptor Heap
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
@@ -101,6 +145,8 @@ impl SwapChainManager {
             depth_buffer: None,
             width,
             height,
+            flags: DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32),
+            frame_latency,
         };
 
         mgr.create_render_target_views(device)?;
@@ -240,7 +286,7 @@ impl SwapChainManager {
                 width,
                 height,
                 DXGI_FORMAT_R8G8B8A8_UNORM,
-                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                self.flags,
             )?;
         }
 
@@ -250,8 +296,29 @@ impl SwapChainManager {
         self.create_depth_stencil_view(device)
     }
 
+    pub(crate) fn set_menu_latency(&mut self, in_menu: bool) -> WinResult<()> {
+        if let Some(latency) = &mut self.frame_latency {
+            let limit = if in_menu { 1 } else { FRAME_BUFFER_COUNT as u32 };
+            if limit != latency.limit {
+                unsafe { self.swapchain.SetMaximumFrameLatency(limit)?; }
+                latency.limit = limit;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait_for_frame(&self) {
+        if let Some(latency) = &self.frame_latency && !latency.waited.swap(true, Ordering::Relaxed) {
+            // A minimized or occluded window may stop presenting temporarily.
+            unsafe { WaitForSingleObject(latency.handle, 50); }
+        }
+    }
+
     /// Present current backbuffer to display
     pub fn present(&self, vsync: bool) -> WinResult<()> {
+        if let Some(latency) = &self.frame_latency {
+            latency.waited.store(false, Ordering::Relaxed);
+        }
         let sync_interval = if vsync { 1 } else { 0 };
         unsafe {
             self.swapchain.Present(sync_interval, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).ok()

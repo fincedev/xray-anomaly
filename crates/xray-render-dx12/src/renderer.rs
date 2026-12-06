@@ -163,23 +163,39 @@ impl Dx12Renderer {
 
     /// Attach a native Win32 window and initialize presentation swapchain
     pub fn attach_window(&mut self, hwnd: HWND, width: u32, height: u32) -> WinResult<()> {
+        self.attach_window_with_frame_latency(hwnd, width, height, false)
+    }
+
+    pub fn attach_window_with_frame_latency(&mut self, hwnd: HWND, width: u32, height: u32, waitable: bool) -> WinResult<()> {
         if self.in_frame {
             return Err(windows::core::Error::from_hresult(HRESULT(0x80004005u32 as i32)));
         }
         self.wait_for_gpu()?;
-        let swapchain = SwapChainManager::new(
+        let swapchain = SwapChainManager::new_with_frame_latency(
             &self.device_ctx.factory,
             &self.device_ctx.direct_queue,
             &self.device_ctx.device,
             hwnd,
             width,
             height,
+            waitable,
         )?;
 
         self.hwnd = Some(hwnd);
         self.width = width;
         self.height = height;
         self.swapchain = Some(swapchain);
+        Ok(())
+    }
+
+    /// Wait for room in the presentation queue before sampling menu input.
+    pub fn prepare_menu_frame(&mut self, in_menu: bool) -> WinResult<()> {
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.set_menu_latency(in_menu)?;
+            if in_menu {
+                swapchain.wait_for_frame();
+            }
+        }
         Ok(())
     }
 
@@ -202,6 +218,7 @@ impl Dx12Renderer {
         if self.swapchain.is_none() || self.in_frame || self.asset_staging_bytes.is_some() {
             return Err(windows::core::Error::from_hresult(HRESULT(0x80004005u32 as i32)));
         }
+        self.swapchain.as_ref().unwrap().wait_for_frame();
 
         let cmd = self.acquire_command_list()?;
 

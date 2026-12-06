@@ -527,7 +527,7 @@ mod tests {
         assert_eq!(menu.button_rect(last, [1024, 576]), [0.0; 4]);
         let mut input = EngineInput::new();
         input.on_mouse_wheel(-1.0);
-        menu.handle_input(&input, 1024, 576);
+        menu.handle_input(&input, 1024, 576, true);
         assert!(menu.settings_offset > 0);
         menu.focus(last);
         assert!(menu.button_rect(last, [1024, 576])[3] > 0.0);

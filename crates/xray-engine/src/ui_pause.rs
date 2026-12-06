@@ -20,6 +20,7 @@ pub(crate) mod layout;
 mod catalog;
 mod settings;
 mod live;
+mod pointer;
 pub(crate) use live::LiveOptions;
 use layout::{MainAction, MenuArt, MenuLayouts, Rect, contains, draw_text_in};
 use settings::{Control, SettingsTab};
@@ -54,22 +55,26 @@ mod tests {
     }
 
     #[test]
-    fn menu_mouse_acceleration_is_opt_in_and_persists() {
+    fn menu_mouse_options_are_opt_in_and_persist() {
         let path = std::env::temp_dir().join(format!("xray-menu-acceleration-{}.ltx", std::process::id()));
         fs::write(&path, "[extras]\ninventory_item_picker = true\n").unwrap();
         let mut menu = PauseMenu::default();
         menu.configure(MenuSettings::default(), Some(path.clone()));
         assert!(!menu.settings().extras.menu_mouse_acceleration);
+        assert!(!menu.settings().extras.menu_mouse_smoothing);
 
         menu.settings_tab = SettingsTab::Extras;
         menu.activate_setting(Control::MenuMouseAcceleration);
+        menu.activate_setting(Control::MenuMouseSmoothing);
         menu.save_settings().unwrap();
         let saved = MenuSettings::load(&path, MenuSettings::default()).unwrap();
         assert!(saved.extras.menu_mouse_acceleration);
+        assert!(saved.extras.menu_mouse_smoothing);
         assert!(saved.extras.item_picker);
 
         menu.activate_setting(Control::Default);
         assert!(!menu.pending.extras.menu_mouse_acceleration);
+        assert!(!menu.pending.extras.menu_mouse_smoothing);
         fs::remove_file(path).unwrap();
     }
 
@@ -150,6 +155,7 @@ pub(crate) struct Extras {
     pub backpack_animations: bool,
     pub item_picker: bool,
     pub menu_mouse_acceleration: bool,
+    pub menu_mouse_smoothing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -174,6 +180,7 @@ impl Default for MenuSettings {
                 backpack_animations: true,
                 item_picker: false,
                 menu_mouse_acceleration: false,
+                menu_mouse_smoothing: false,
             },
             scene: SceneSettings::default(),
             live: LiveOptions::default(),
@@ -220,6 +227,10 @@ impl MenuSettings {
                 "menu_mouse_acceleration" => {
                     settings.extras.menu_mouse_acceleration =
                         boolean().unwrap_or(settings.extras.menu_mouse_acceleration);
+                }
+                "menu_mouse_smoothing" => {
+                    settings.extras.menu_mouse_smoothing =
+                        boolean().unwrap_or(settings.extras.menu_mouse_smoothing);
                 }
                 "fov" => settings.fov = number(5.0, 140.0).unwrap_or(settings.fov),
                 "hud_fov" => settings.hud_fov = number(0.1, 1.0).unwrap_or(settings.hud_fov),
@@ -278,7 +289,7 @@ impl MenuSettings {
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut text = format!(
             concat!(
-                "[extras]\nbackpack_animations = {}\ninventory_item_picker = {}\nmenu_mouse_acceleration = {}\n\n",
+                "[extras]\nbackpack_animations = {}\ninventory_item_picker = {}\nmenu_mouse_acceleration = {}\nmenu_mouse_smoothing = {}\n\n",
                 "[display]\nfov = {}\nhud_fov = {}\nvisibility_scale = {}\nvsync = {}\nborderless = {}\nmonitor = {}\nresolution = {}x{}\n\n",
                 "[graphics]\ngeometry_lod = {}\ndetail_radius = {}\ndetail_density = {}\ndetail_height = {}\n",
                 "sunlight = {}\nvolumetric_shafts = {}\n\n",
@@ -287,6 +298,7 @@ impl MenuSettings {
             self.extras.backpack_animations,
             self.extras.item_picker,
             self.extras.menu_mouse_acceleration,
+            self.extras.menu_mouse_smoothing,
             self.fov,
             self.hud_fov,
             self.visibility_scale,
@@ -380,6 +392,7 @@ pub(crate) struct PauseMenu {
     save_offset: usize,
     load_error: Option<String>,
     quit_pressed: Option<bool>,
+    pointer: pointer::MenuPointer,
 }
 
 impl Default for PauseMenu {
@@ -408,6 +421,7 @@ impl Default for PauseMenu {
             save_offset: 0,
             load_error: None,
             quit_pressed: None,
+            pointer: pointer::MenuPointer::default(),
         }
     }
 }
@@ -547,6 +561,9 @@ impl PauseMenu {
     }
 
     fn show(&mut self, page: Page) {
+        if self.page == Page::Closed || page == Page::Closed {
+            self.reset_pointer();
+        }
         self.page = page;
         self.quit_pressed = None;
         self.focused = 0;
@@ -670,6 +687,9 @@ impl PauseMenu {
         if let Some(path) = &self.path {
             self.pending.save(path)?;
         }
+        if self.current.extras.menu_mouse_smoothing != self.pending.extras.menu_mouse_smoothing {
+            self.reset_pointer();
+        }
         self.current = self.pending;
         self.show(Page::Main);
         Ok(())
@@ -699,6 +719,7 @@ impl PauseMenu {
             Control::Backpack => self.pending.extras.backpack_animations ^= true,
             Control::Picker => self.pending.extras.item_picker ^= true,
             Control::MenuMouseAcceleration => self.pending.extras.menu_mouse_acceleration ^= true,
+            Control::MenuMouseSmoothing => self.pending.extras.menu_mouse_smoothing ^= true,
             Control::ScreenMode => self.pending.borderless ^= true,
             Control::Monitor | Control::Resolution => { self.adjust_choice(control, 1); }
             Control::Vsync => self.pending.vsync ^= true,
@@ -911,13 +932,23 @@ impl PauseMenu {
         self.focused = row;
     }
 
-    pub fn handle_input(&mut self, input: &EngineInput, width: u32, height: u32) -> MenuOutcome {
+    pub fn handle_input(
+        &mut self,
+        input: &EngineInput,
+        width: u32,
+        height: u32,
+        drawn_cursor: bool,
+    ) -> MenuOutcome {
         if input.is_action_just_pressed(Action::Menu) {
             return self.back();
         }
+        let previous = self.pointer.position();
+        let position = self.pointer.update(
+            input.mouse_position(), [width, height], Instant::now(), drawn_cursor && self.current.extras.menu_mouse_smoothing,
+        );
         let native_quit = self.page == Page::Quit && self.layouts.quit.is_some();
         if let Some(dialog) = self.layouts.quit.as_ref().filter(|_| native_quit) {
-            let choice = dialog.choice_at(viewport([width, height]), input.mouse_position());
+            let choice = dialog.choice_at(viewport([width, height]), position);
             if input.is_mouse_just_pressed(MouseButton::Left) {
                 self.quit_pressed = choice;
             }
@@ -955,14 +986,11 @@ impl PauseMenu {
         }
         if !native_quit && let Some(row) = self.shown_rows().find(|row| {
             let rect = self.button_rect(*row, [width, height]);
-            contains(
-                rect,
-                input.mouse_position(),
-            ) && rect[2] > 0.0 && rect[3] > 0.0
+            contains(rect, position) && rect[2] > 0.0 && rect[3] > 0.0
         }) {
             if input.is_mouse_just_pressed(MouseButton::Left) {
                 self.focus(row);
-                if self.adjust_setting_at(row, [width, height], input.mouse_position()) {
+                if self.adjust_setting_at(row, [width, height], position) {
                     return MenuOutcome::Stay;
                 }
                 return self.activate(row);
@@ -973,12 +1001,12 @@ impl PauseMenu {
                     .settings_controls()
                     .nth(row)
                     .is_some_and(|control| control != Control::ScreenMode)
-                && self.adjust_setting_at(row, [width, height], input.mouse_position())
+                && self.adjust_setting_at(row, [width, height], position)
             {
                 self.focus(row);
                 return MenuOutcome::Stay;
             }
-            if input.mouse_delta() != (0.0, 0.0) {
+            if previous.is_some_and(|previous| previous != position) || input.mouse_delta() != (0.0, 0.0) {
                 self.focus(row);
             }
         }
@@ -1007,6 +1035,14 @@ impl PauseMenu {
             return self.activate(self.focused);
         }
         MenuOutcome::Stay
+    }
+
+    pub fn reset_pointer(&mut self) {
+        self.pointer = pointer::MenuPointer::default();
+    }
+
+    pub fn pointer_position(&self, direct: (f32, f32)) -> (f32, f32) {
+        self.pointer.position().unwrap_or(direct)
     }
 
     fn adjust_setting_at(&mut self, row: usize, size: [u32; 2], pos: (f32, f32)) -> bool {
@@ -1342,19 +1378,19 @@ mod quit_dialog_tests {
         let mut input = EngineInput::default();
         input.on_mouse_move(yes[0], yes[1]);
         input.on_mouse_down(MouseButton::Left);
-        assert!(matches!(menu.handle_input(&input, size[0], size[1]), MenuOutcome::Stay));
+        assert!(matches!(menu.handle_input(&input, size[0], size[1], true), MenuOutcome::Stay));
         input.begin_frame();
         input.on_mouse_move(no[0], no[1]);
         input.on_mouse_up(MouseButton::Left);
-        assert!(matches!(menu.handle_input(&input, size[0], size[1]), MenuOutcome::Stay));
+        assert!(matches!(menu.handle_input(&input, size[0], size[1], true), MenuOutcome::Stay));
         assert!(menu.page == Page::Quit);
 
         input.begin_frame();
         input.on_mouse_move(yes[0], yes[1]);
         input.on_mouse_down(MouseButton::Left);
-        menu.handle_input(&input, size[0], size[1]);
+        menu.handle_input(&input, size[0], size[1], true);
         input.begin_frame();
         input.on_mouse_up(MouseButton::Left);
-        assert!(matches!(menu.handle_input(&input, size[0], size[1]), MenuOutcome::Quit));
+        assert!(matches!(menu.handle_input(&input, size[0], size[1], true), MenuOutcome::Quit));
     }
 }
